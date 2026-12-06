@@ -195,8 +195,11 @@ type ApproveParams struct {
 	LicenseID string
 	SeatID    string // empty: the owner's own seat
 	Policy    model.SeatDevicePolicy
-	IPAddress string
-	Now       time.Time
+	// Invitations is the licence's invitation cap: a sign-in that
+	// accepts an expired invite takes a seat only within it.
+	Invitations model.Limit
+	IPAddress   string
+	Now         time.Time
 }
 
 // ApproveOutcome reports what approval did.
@@ -287,6 +290,16 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 				return ErrSeatGone
 			}
 			if seat.AcceptedAt == nil {
+				// An expired invite holds no place (liveSeatsSQL), so
+				// accepting it takes one: only while the licence has room.
+				if seat.InviteExpiresAt != nil && !p.Now.Before(*seat.InviteExpiresAt) {
+					if err := seatFitsIn(ctx, tx, lic.ID, p.Invitations); err != nil {
+						if errors.Is(err, ErrSeatLimitReached) {
+							return ErrSeatGone
+						}
+						return err
+					}
+				}
 				if err := acceptSeatIn(ctx, tx, seat, p.Now); err != nil {
 					return err
 				}

@@ -9,6 +9,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/uptrace/bun"
+
 	"github.com/tabloy/keygate/internal/model"
 )
 
@@ -128,6 +130,13 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 			*seat = *existing
 			return SeatExisted, tx.Commit()
 		}
+		// An expired invite holds no seat (liveSeatsSQL); renewing it
+		// takes one, so it needs room like a new invite.
+		if existing.InviteExpiresAt != nil && !existing.InviteExpiresAt.After(time.Now()) {
+			if err := seatFitsIn(ctx, tx, seat.LicenseID, limit); err != nil {
+				return "", err
+			}
+		}
 		// Pending re-invite → rotate token, refresh expiry, allow
 		// role upgrade. user_id / accepted_at remain NULL.
 		if _, err := tx.NewUpdate().Model((*model.Seat)(nil)).
@@ -148,18 +157,9 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 		return "", err
 	}
 
-	// Capacity check — only count rows that aren't soft-deleted.
-	if !limit.Unlimited {
-		var count int
-		if err := tx.NewRaw(
-			"SELECT COUNT(*) FROM seats WHERE license_id = ? AND removed_at IS NULL",
-			seat.LicenseID,
-		).Scan(ctx, &count); err != nil {
-			return "", err
-		}
-		if count >= limit.Value {
-			return "", ErrSeatLimitReached
-		}
+	// Capacity check — only seats that hold a place (liveSeatsSQL).
+	if err := seatFitsIn(ctx, tx, seat.LicenseID, limit); err != nil {
+		return "", err
 	}
 
 	// The caller passes seat.InviteTokenHash + seat.InviteExpiresAt
@@ -365,9 +365,34 @@ func (s *Store) ListSeats(ctx context.Context, licenseID string, p Page) ([]*mod
 	return out, total, nil
 }
 
+// liveSeatsSQL counts the seats that hold a place on a licence: accepted
+// ones, and pending invites still inside their window. An invite that
+// expired unanswered holds nothing; nothing sweeps those rows away
+// (removed_at stays NULL), so counting them would let unanswered invites
+// fill a licence's seats for good. (Upstream ac2268c.)
+const liveSeatsSQL = `SELECT COUNT(*) FROM seats WHERE license_id = ? AND removed_at IS NULL
+	AND (accepted_at IS NOT NULL OR invite_expires_at IS NULL OR invite_expires_at > now())`
+
 func (s *Store) CountActiveSeats(ctx context.Context, licenseID string) (int, error) {
-	return s.DB.NewSelect().Model((*model.Seat)(nil)).
-		Where("license_id = ? AND removed_at IS NULL", licenseID).Count(ctx)
+	var n int
+	err := s.DB.NewRaw(liveSeatsSQL, licenseID).Scan(ctx, &n)
+	return n, err
+}
+
+// seatFitsIn reports ErrSeatLimitReached when the licence's live seats
+// already fill limit. Run it under the licence row lock.
+func seatFitsIn(ctx context.Context, db bun.IDB, licenseID string, limit model.Limit) error {
+	if limit.Unlimited {
+		return nil
+	}
+	var n int
+	if err := db.NewRaw(liveSeatsSQL, licenseID).Scan(ctx, &n); err != nil {
+		return err
+	}
+	if n >= limit.Value {
+		return ErrSeatLimitReached
+	}
+	return nil
 }
 
 func (s *Store) RemoveSeat(ctx context.Context, id string) error {

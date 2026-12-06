@@ -303,7 +303,8 @@ func (s *SeatDeviceService) Approve(ctx context.Context, linkToken, ip string) (
 	}
 	out, err := s.store.ApproveDesktopSignin(ctx, store.ApproveParams{
 		LinkToken: linkToken, LicenseID: holding.License.ID, SeatID: seatID,
-		Policy: holding.License.SeatDevicePolicy(), IPAddress: ip, Now: s.now(),
+		Policy: holding.License.SeatDevicePolicy(), Invitations: holding.License.EffectiveLimits().Invitations,
+		IPAddress: ip, Now: s.now(),
 	})
 	switch {
 	case errors.Is(err, store.ErrSigninNotPending):
