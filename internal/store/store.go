@@ -2263,8 +2263,7 @@ func (s *Store) ActivateWithinLimit(ctx context.Context, act *model.Activation, 
 	defer tx.Rollback()
 
 	// Lock the license row to serialize concurrent activations
-	_, err = tx.NewRaw("SELECT id FROM licenses WHERE id = ? FOR UPDATE", act.LicenseID).Exec(ctx)
-	if err != nil {
+	if err := lockUsableLicense(ctx, tx, act.LicenseID); err != nil {
 		return err
 	}
 

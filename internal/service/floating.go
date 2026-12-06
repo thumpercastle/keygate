@@ -65,6 +65,9 @@ func (s *FloatingService) CheckOut(ctx context.Context, in CheckOutInput) (*Chec
 	// This prevents race conditions where concurrent checkouts could exceed maxSessions
 	isNew, err := s.store.CheckOutFloatingWithLimit(ctx, sess, maxSessions)
 	if err != nil {
+		if errors.Is(err, store.ErrLicenseStopped) {
+			return nil, licenseNotFound() // as loadLicenseForSDK answers a stopped licence
+		}
 		if errors.Is(err, store.ErrFloatingLimitReached) {
 			active, _ := s.store.CountActiveFloating(ctx, lic.ID)
 			return nil, apperr.WithDetails(

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/uptrace/bun"
@@ -261,6 +262,10 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 		if err := tx.NewSelect().Model(lic).Where("id = ?", p.LicenseID).
 			For("UPDATE").Scan(ctx); err != nil {
 			return err
+		}
+		// Read usable before the lock; stopped since, it holds no seat.
+		if slices.Contains(stoppedStatuses, lic.Status) {
+			return ErrSeatGone
 		}
 		email := req.Email
 
