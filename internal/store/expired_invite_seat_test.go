@@ -89,13 +89,15 @@ func TestSeatSigninOnExpiredInviteRespectsTheLimit(t *testing.T) {
 
 func liveInvite(lic *model.License, email string) *model.Seat {
 	until := time.Now().Add(24 * time.Hour)
-	return &model.Seat{LicenseID: lic.ID, Email: email, Role: "member", InviteExpiresAt: &until}
+	_, hash := store.GenerateSeatInviteToken() // as AddSeat mints one
+	return &model.Seat{LicenseID: lic.ID, Email: email, Role: "member", InviteTokenHash: hash, InviteExpiresAt: &until}
 }
 
 func seedExpiredInvite(t *testing.T, s *store.Store, ctx context.Context, lic *model.License, email string, limit model.Limit) *model.Seat {
 	t.Helper()
 	expired := time.Now().Add(-time.Hour)
-	seat := &model.Seat{LicenseID: lic.ID, Email: email, Role: "member", InviteExpiresAt: &expired}
+	_, hash := store.GenerateSeatInviteToken()
+	seat := &model.Seat{LicenseID: lic.ID, Email: email, Role: "member", InviteTokenHash: hash, InviteExpiresAt: &expired}
 	if _, err := s.AddSeatWithinCap(ctx, seat, limit); err != nil {
 		t.Fatalf("seed the expired invite: %v", err)
 	}
