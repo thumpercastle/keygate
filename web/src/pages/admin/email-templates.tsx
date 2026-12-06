@@ -15,90 +15,60 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { useI18n } from "@/i18n"
+import { type TranslationKeys, useI18n } from "@/i18n"
 import { admin } from "@/lib/api"
 
-// Every email the server sends, in the order a customer meets them.
-// SiteName, PortalURL and BrandColor are available in every template
-// (see EmailService.templateData); they are listed last on each. A
-// template can set its own subject with {{define "subject"}}…{{end}}.
-const TEMPLATE_META: Record<string, { label: string; variables: string[] }> = {
-  otp_code: { label: "Sign-in code", variables: ["Code", "SiteName", "PortalURL", "BrandColor"] },
-  welcome: { label: "Welcome", variables: ["Name", "SiteName", "PortalURL", "BrandColor"] },
-  license_created: {
-    label: "Licence ready",
-    variables: ["Product", "Plan", "LicenseKey", "DownloadURL", "SiteName", "PortalURL", "BrandColor"],
-  },
-  seat_invite: {
-    label: "Seat invitation",
-    variables: ["Product", "Inviter", "InviteURL", "DownloadURL", "SiteName", "PortalURL", "BrandColor"],
-  },
-  desktop_signin: {
-    label: "App sign-in link",
-    variables: ["Product", "Device", "Link", "SiteName", "PortalURL", "BrandColor"],
-  },
-  admin_invite: {
-    label: "Admin added",
-    variables: ["Inviter", "Role", "LoginURL", "SiteName", "PortalURL", "BrandColor"],
-  },
-  trial_ending: {
-    label: "Trial ending (subscription)",
-    variables: ["Product", "TrialEnd", "SiteName", "PortalURL", "BrandColor"],
-  },
+// Headings for the groups the server puts each email in.
+const GROUP_TITLE: Record<string, TranslationKeys> = {
+  licenses: "settings.templateGroupLicenses",
+  billing: "settings.templateGroupBilling",
+  account: "settings.templateGroupAccount",
+}
+
+// Label for each email (a translation key). The list of emails, their
+// group, variables and order come from the server (service.emailTemplates),
+// so an email added there is listed in its group, under its key, even
+// before it has a label here.
+// fallbackNote: trials that move, or will move, to their plan's fallback
+// plan get this email too, so a customised copy should name it with
+// {{.FallbackPlan}}; the key of the note that says so.
+const TEMPLATE_META: Record<string, { label: TranslationKeys; fallbackNote?: TranslationKeys }> = {
+  license_created: { label: "settings.templateLabel.license_created" },
   license_expiring: {
-    label: "Licence or trial expiring",
-    variables: ["Product", "LicenseKey", "ExpiresAt", "DaysLeft", "IsTrial", "SiteName", "PortalURL", "BrandColor"],
+    label: "settings.templateLabel.license_expiring",
+    fallbackNote: "settings.templateFallbackNoteExpiring",
   },
-  trial_expired: { label: "Trial ended", variables: ["Product", "SiteName", "PortalURL", "BrandColor"] },
-  renewal_reminder: {
-    label: "Renewal reminder",
-    variables: ["Product", "RenewalDate", "SiteName", "PortalURL", "BrandColor"],
+  updates_ending: { label: "settings.templateLabel.updates_ending" },
+  license_expired: { label: "settings.templateLabel.license_expired" },
+  trial_expired: {
+    label: "settings.templateLabel.trial_expired",
+    fallbackNote: "settings.templateFallbackNoteExpired",
   },
-  plan_changed: {
-    label: "Plan changed",
-    variables: ["Product", "OldPlan", "NewPlan", "SiteName", "PortalURL", "BrandColor"],
-  },
-  payment_action_required: {
-    label: "Payment needs confirming",
-    variables: ["Product", "InvoiceURL", "SiteName", "PortalURL", "BrandColor"],
-  },
-  payment_failed: { label: "Payment failed", variables: ["Product", "SiteName", "PortalURL", "BrandColor"] },
-  payment_overdue: {
-    label: "Payment still outstanding (day 7)",
-    variables: ["Product", "SiteName", "PortalURL", "BrandColor"],
-  },
-  payment_final_notice: {
-    label: "Final payment notice (day 14)",
-    variables: ["Product", "SiteName", "PortalURL", "BrandColor"],
-  },
-  payment_recovered: {
-    label: "Payment received after failure",
-    variables: ["Product", "SiteName", "PortalURL", "BrandColor"],
-  },
-  subscription_canceled: {
-    label: "Subscription cancelled",
-    variables: ["Product", "Immediate", "SiteName", "PortalURL", "BrandColor"],
-  },
-  license_expired: { label: "Licence expired", variables: ["Product", "SiteName", "PortalURL", "BrandColor"] },
-  license_suspended: {
-    label: "Licence suspended",
-    variables: ["Product", "Reason", "SiteName", "PortalURL", "BrandColor"],
-  },
-  updates_ending: {
-    label: "Updates ending",
-    variables: ["Product", "LicenseKey", "UpdatesUntil", "SiteName", "PortalURL", "BrandColor"],
-  },
-  quota_warning: {
-    label: "Usage quota warning",
-    variables: ["Product", "Feature", "Used", "Limit", "Pct", "SiteName", "PortalURL", "BrandColor"],
-  },
+  license_suspended: { label: "settings.templateLabel.license_suspended" },
+  quota_warning: { label: "settings.templateLabel.quota_warning" },
+  seat_invite: { label: "settings.templateLabel.seat_invite" },
+  trial_ending: { label: "settings.templateLabel.trial_ending" },
+  renewal_reminder: { label: "settings.templateLabel.renewal_reminder" },
+  plan_changed: { label: "settings.templateLabel.plan_changed" },
+  subscription_canceled: { label: "settings.templateLabel.subscription_canceled" },
+  payment_failed: { label: "settings.templateLabel.payment_failed" },
+  dunning_second: { label: "settings.templateLabel.dunning_second" },
+  dunning_final: { label: "settings.templateLabel.dunning_final" },
+  payment_action_required: { label: "settings.templateLabel.payment_action_required" },
+  payment_recovered: { label: "settings.templateLabel.payment_recovered" },
+  welcome: { label: "settings.templateLabel.welcome" },
+  login_code: { label: "settings.templateLabel.login_code" },
+  desktop_signin: { label: "settings.templateLabel.desktop_signin" },
+  admin_invite: { label: "settings.templateLabel.admin_invite" },
 }
 
 export default function EmailTemplatesManager() {
   const { t } = useI18n()
+  const labelOf = (key: string) => (TEMPLATE_META[key] ? t(TEMPLATE_META[key].label) : key)
   const qc = useQueryClient()
   const [editing, setEditing] = useState<string | null>(null)
   const [editValue, setEditValue] = useState("")
+  const [editSubject, setEditSubject] = useState("")
   const [previewing, setPreviewing] = useState<string | null>(null)
 
   const { data, isLoading } = useQuery({
@@ -107,8 +77,23 @@ export default function EmailTemplatesManager() {
   })
 
   const saveMut = useMutation({
-    mutationFn: (params: { key: string; value: string }) =>
-      admin.updateSettings({ [`email_template_${params.key}`]: params.value }),
+    // Only what was edited is sent, so changing the subject does not
+    // re-save (and re-validate) a body saved under older rules. A body or
+    // subject equal to the default is stored empty, so the email keeps
+    // following the default if a later version changes it.
+    mutationFn: (params: { key: string; value: string; subject: string }) => {
+      const tmpl = templates[params.key]
+      const changes: Record<string, string> = {}
+      if (params.value !== (tmpl?.custom || tmpl?.default || "")) {
+        changes[`email_template_${params.key}`] =
+          params.value.trim() === (tmpl?.default || "").trim() ? "" : params.value
+      }
+      const subject = params.subject.trim()
+      if (subject !== (tmpl?.subject_custom || tmpl?.subject_default || "")) {
+        changes[`email_subject_${params.key}`] = subject === (tmpl?.subject_default || "") ? "" : subject
+      }
+      return Object.keys(changes).length ? admin.updateSettings(changes) : Promise.resolve(null)
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin", "email-templates"] })
       setEditing(null)
@@ -122,7 +107,7 @@ export default function EmailTemplatesManager() {
   // AlertDialog stops a misclick from wiping work.
   const [confirmReset, setConfirmReset] = useState<string | null>(null)
   const resetMut = useMutation({
-    mutationFn: (key: string) => admin.updateSettings({ [`email_template_${key}`]: "" }),
+    mutationFn: (key: string) => admin.updateSettings({ [`email_template_${key}`]: "", [`email_subject_${key}`]: "" }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin", "email-templates"] })
       setConfirmReset(null)
@@ -131,10 +116,14 @@ export default function EmailTemplatesManager() {
   })
 
   const templates = data?.templates || {}
+  const order = data?.order || []
+  const variablesOf = (key: string) => templates[key]?.variables || []
+  const groupOf = (key: string) => templates[key]?.group || ""
 
   const startEdit = (key: string) => {
     const tmpl = templates[key]
     setEditValue(tmpl?.custom || tmpl?.default || "")
+    setEditSubject(tmpl?.subject_custom || tmpl?.subject_default || "")
     setEditing(key)
   }
 
@@ -143,20 +132,25 @@ export default function EmailTemplatesManager() {
   // preview is of the draft, before it is saved.
   const [preview, setPreview] = useState<{ subject: string; html: string } | null>(null)
   const previewMut = useMutation({
-    mutationFn: (p: { key: string; template?: string }) => admin.previewEmailTemplate(p.key, p.template),
+    mutationFn: (p: { key: string; template?: string; subject?: string }) =>
+      admin.previewEmailTemplate(p.key, p.template, p.subject),
     onSuccess: (r) => setPreview(r),
-    onError: (e: Error) => showToast(e.message, "error"),
+    onError: (e: Error) => {
+      setPreviewing(null)
+      showToast(e.message, "error")
+    },
   })
   const sendTestMut = useMutation({
-    mutationFn: (p: { key: string; template?: string }) => admin.sendTemplateTest(p.key, p.template),
+    mutationFn: (p: { key: string; template?: string; subject?: string }) =>
+      admin.sendTemplateTest(p.key, p.template, p.subject),
     onSuccess: (r) => showToast(t("settings.testEmailSentTo", { email: r.to }), "success"),
     onError: (e: Error) => showToast(e.message, "error"),
   })
 
-  const openPreview = (key: string, draft?: string) => {
+  const openPreview = (key: string, draft?: { template: string; subject: string }) => {
     setPreview(null)
     setPreviewing(key)
-    previewMut.mutate({ key, template: draft })
+    previewMut.mutate({ key, template: draft?.template, subject: draft?.subject })
   }
 
   return (
@@ -175,68 +169,84 @@ export default function EmailTemplatesManager() {
             <div className="h-32 bg-muted rounded-lg animate-pulse" />
           ) : (
             <div className="space-y-2">
-              {Object.entries(TEMPLATE_META).map(([key, meta]) => {
+              {order.map((key, i) => {
+                const meta = TEMPLATE_META[key]
                 const tmpl = templates[key]
-                const isCustomized = !!tmpl?.custom
+                const isCustomized = !!tmpl?.custom || !!tmpl?.subject_custom
+                const newGroup = i === 0 || groupOf(order[i - 1]) !== groupOf(key)
 
                 return (
-                  <div key={key} className="flex items-center justify-between p-3 border rounded-lg">
-                    <div className="flex items-center gap-3">
-                      <Code className="h-4 w-4 text-muted-foreground" />
-                      <div>
-                        <span className="text-sm font-medium">{meta.label}</span>
-                        {isCustomized && (
-                          <Badge variant="secondary" className="ml-2 text-xs">
-                            customized
-                          </Badge>
-                        )}
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {meta.variables.map((v) => `{{.${v}}}`).join(", ")}
+                  <div key={key}>
+                    {newGroup && (
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-3 pb-1">
+                        {groupOf(key) in GROUP_TITLE ? t(GROUP_TITLE[groupOf(key)]) : groupOf(key)}
+                      </h3>
+                    )}
+                    <div className="flex items-center justify-between p-3 border rounded-lg">
+                      <div className="flex items-center gap-3">
+                        <Code className="h-4 w-4 text-muted-foreground" />
+                        <div>
+                          <span className="text-sm font-medium">{labelOf(key)}</span>
+                          {isCustomized && (
+                            <Badge variant="secondary" className="ml-2 text-xs">
+                              {t("settings.templateCustomized")}
+                            </Badge>
+                          )}
+                          <div className="text-xs text-muted-foreground mt-0.5">
+                            {variablesOf(key)
+                              .map((v) => `{{.${v}}}`)
+                              .join(", ")}
+                          </div>
+                          {!!tmpl?.custom && meta?.fallbackNote && !tmpl.custom.includes(".FallbackPlan") && (
+                            <div className="text-xs text-amber-700 dark:text-amber-400 mt-0.5">
+                              {t(meta.fallbackNote)}
+                            </div>
+                          )}
                         </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        onClick={() => openPreview(key)}
-                        title={t("settings.templatePreview")}
-                      >
-                        <Eye className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        disabled={sendTestMut.isPending}
-                        onClick={() => sendTestMut.mutate({ key })}
-                        title={t("settings.sendTestEmailToMe")}
-                        aria-label={t("settings.sendTestEmailToMe")}
-                      >
-                        <Send className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        onClick={() => startEdit(key)}
-                        title={t("settings.editTemplate")}
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </Button>
-                      {isCustomized && (
+                      <div className="flex items-center gap-1">
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-8 w-8 text-orange-600"
-                          onClick={() => setConfirmReset(key)}
-                          title={t("settings.resetTemplate")}
-                          disabled={resetMut.isPending && resetMut.variables === key}
+                          className="h-8 w-8"
+                          onClick={() => openPreview(key)}
+                          title={t("settings.templatePreview")}
                         >
-                          <RotateCcw className="h-4 w-4" />
+                          <Eye className="h-4 w-4" />
                         </Button>
-                      )}
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8"
+                          disabled={sendTestMut.isPending}
+                          onClick={() => sendTestMut.mutate({ key })}
+                          title={t("settings.sendTestEmailToMe")}
+                          aria-label={t("settings.sendTestEmailToMe")}
+                        >
+                          <Send className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8"
+                          onClick={() => startEdit(key)}
+                          title={t("settings.editTemplate")}
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                        {isCustomized && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-orange-600"
+                            onClick={() => setConfirmReset(key)}
+                            title={t("settings.resetTemplate")}
+                            disabled={resetMut.isPending && resetMut.variables === key}
+                          >
+                            <RotateCcw className="h-4 w-4" />
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )
@@ -251,29 +261,51 @@ export default function EmailTemplatesManager() {
         <DialogContent className="max-w-3xl">
           <DialogHeader>
             <DialogTitle>
-              {t("settings.editTemplate")}: {editing && TEMPLATE_META[editing]?.label}
+              {t("settings.editTemplate")}: {editing && labelOf(editing)}
             </DialogTitle>
           </DialogHeader>
           <DialogBody>
             <div className="space-y-3">
               <div className="text-xs text-muted-foreground">
                 {t("settings.templateVariables")}:{" "}
-                {editing && TEMPLATE_META[editing]?.variables.map((v) => `{{.${v}}}`).join(", ")}
+                {editing &&
+                  variablesOf(editing)
+                    .map((v) => `{{.${v}}}`)
+                    .join(", ")}
               </div>
+              <label className="block text-xs font-medium" htmlFor="email-template-subject">
+                {t("settings.templateSubject")}
+              </label>
+              <input
+                id="email-template-subject"
+                className="w-full font-mono text-xs p-2 border rounded-lg bg-muted/50 focus:outline-none focus:ring-2 focus:ring-primary"
+                value={editSubject}
+                maxLength={300}
+                onChange={(e) => setEditSubject(e.target.value.replace(/[\r\n]+/g, " "))}
+              />
+              {editing && TEMPLATE_META[editing]?.fallbackNote && !editValue.includes(".FallbackPlan") && (
+                <div className="text-xs text-amber-700 dark:text-amber-400">
+                  {t(TEMPLATE_META[editing].fallbackNote as TranslationKeys)}
+                </div>
+              )}
               <textarea
                 className="w-full h-64 font-mono text-xs p-3 border rounded-lg bg-muted/50 resize-y focus:outline-none focus:ring-2 focus:ring-primary"
                 value={editValue}
                 onChange={(e) => setEditValue(e.target.value)}
               />
-              <p className="text-xs text-muted-foreground">{t("settings.templateSubjectHint")}</p>
               <div className="flex justify-end gap-2">
-                <Button variant="outline" onClick={() => editing && openPreview(editing, editValue)}>
+                <Button
+                  variant="outline"
+                  onClick={() => editing && openPreview(editing, { template: editValue, subject: editSubject })}
+                >
                   {t("settings.templatePreview")}
                 </Button>
                 <Button
                   variant="outline"
                   disabled={sendTestMut.isPending}
-                  onClick={() => editing && sendTestMut.mutate({ key: editing, template: editValue })}
+                  onClick={() =>
+                    editing && sendTestMut.mutate({ key: editing, template: editValue, subject: editSubject })
+                  }
                 >
                   {t("settings.sendTestEmailToMe")}
                 </Button>
@@ -281,7 +313,7 @@ export default function EmailTemplatesManager() {
                   {t("common.cancel")}
                 </Button>
                 <Button
-                  onClick={() => editing && saveMut.mutate({ key: editing, value: editValue })}
+                  onClick={() => editing && saveMut.mutate({ key: editing, value: editValue, subject: editSubject })}
                   disabled={saveMut.isPending}
                 >
                   {saveMut.isPending ? t("common.loading") : t("common.save")}
@@ -297,7 +329,7 @@ export default function EmailTemplatesManager() {
         <DialogContent className="max-w-2xl h-[min(760px,85vh)]">
           <DialogHeader>
             <DialogTitle>
-              {t("settings.templatePreview")}: {previewing && TEMPLATE_META[previewing]?.label}
+              {t("settings.templatePreview")}: {previewing && labelOf(previewing)}
             </DialogTitle>
           </DialogHeader>
           <DialogBody>
@@ -326,7 +358,7 @@ export default function EmailTemplatesManager() {
           <AlertDialogHeader>
             <AlertDialogTitle>
               {t("settings.resetTemplateTitle", {
-                template: (confirmReset && TEMPLATE_META[confirmReset]?.label) || "",
+                template: (confirmReset && labelOf(confirmReset)) || "",
               })}
             </AlertDialogTitle>
             <AlertDialogDescription>{t("settings.resetTemplateDesc")}</AlertDialogDescription>

@@ -1,5 +1,6 @@
 import { type ClassValue, clsx } from "clsx"
 import { twMerge } from "tailwind-merge"
+import type { TranslationKeys } from "@/i18n"
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -41,6 +42,14 @@ export function formatDay(date: string | Date | null | undefined, options?: { lo
   })
 }
 
+export function formatLicenseExpiry(
+  validUntil: string | Date | null | undefined,
+  t: (key: TranslationKeys) => string,
+  options?: { locale?: string; timezone?: string },
+): string {
+  return validUntil ? formatDate(validUntil, options) : t("licenses.perpetual")
+}
+
 export function boolColor(active: boolean): string {
   return active ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-800"
 }
@@ -64,4 +73,12 @@ export function statusColor(status: string): string {
     default:
       return "bg-gray-100 text-gray-800"
   }
+}
+
+// Rows show only the tail of a key, after the prefix of the product
+// that issued it. The full value never rides in a list or detail
+// payload: it is fetched per reveal and audited.
+export function maskKey(hint?: string, prefix?: string): string {
+  if (!hint) return "••••"
+  return prefix ? `${prefix}-••••-${hint}` : `••••-${hint}`
 }

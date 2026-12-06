@@ -428,7 +428,7 @@ func TestSeatSignin_ReauthAfter180Days(t *testing.T) {
 func TestSeatSignin_MemberSeatAcceptedAndRemovalSignsOut(t *testing.T) {
 	f := newSeatFixture(t)
 	member := "member-" + f.license.ID + "@example.com"
-	seat, err := f.seats.AddSeat(f.ctx, AddSeatInput{LicenseKey: f.license.LicenseKey, Email: member, ProductID: f.product.ID})
+	seat, err := f.seats.AddSeat(f.ctx, AddSeatInput{LicenseKey: f.license.LicenseKey, Email: member, ProductID: f.product.ID, ActorEmail: f.license.Email})
 	if err != nil {
 		t.Fatalf("add seat: %v", err)
 	}
@@ -452,7 +452,7 @@ func TestSeatSignin_MemberSeatAcceptedAndRemovalSignsOut(t *testing.T) {
 		t.Fatalf("seat not accepted by sign-in: %+v, %v", got, err)
 	}
 
-	if err := f.seats.RemoveSeat(f.ctx, f.license.LicenseKey, seat.ID, f.product.ID, ""); err != nil {
+	if err := f.seats.RemoveSeat(f.ctx, f.license.LicenseKey, seat.ID, f.product.ID, "", f.license.Email); err != nil {
 		t.Fatalf("remove seat: %v", err)
 	}
 	_, err = f.verify(s.DeviceSecret, "member-pc", "")
@@ -473,15 +473,16 @@ func TestSeatSignin_OwnerReleasesSeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := lic.EffectiveLimits().Invitations.Value; got != 2 {
-		t.Fatalf("invitations with owner seated = %d, want 2", got)
+	// The seat limit counts the owner: members get the rest.
+	if seats, _ := lic.Limits(); seats-1 != 2 {
+		t.Fatalf("member places with owner seated = %d, want 2", seats-1)
 	}
 	removed, err := f.st.SetOwnerSeatReleased(f.ctx, lic, true)
 	if err != nil || len(removed) != 1 {
 		t.Fatalf("release owner seat: removed %d, %v", len(removed), err)
 	}
-	if got := lic.EffectiveLimits().Invitations.Value; got != 3 {
-		t.Fatalf("invitations with owner seat released = %d, want 3", got)
+	if seats, _ := lic.Limits(); seats-1 != 3 {
+		t.Fatalf("member places with owner seat released = %d, want 3", seats-1)
 	}
 	_, err = f.verify(s.DeviceSecret, "dev-a", "")
 	assertCode(t, err, 404, "LICENSE_NOT_FOUND")
@@ -531,5 +532,36 @@ func TestSeatSignin_DesktopProductHasNoSeatSignin(t *testing.T) {
 	f.start(f.license.Email, "dev-a", "")
 	if f.lastLink(f.owner()) != "" {
 		t.Fatal("a desktop-only product mailed a seat sign-in link")
+	}
+}
+
+// A licence past its end takes no new device by email sign-in, and the
+// devices signed in to it stop verifying, even while its status still
+// says trialing (the expiry sweep has not run yet): a trial without a
+// card relies on this to end.
+func TestSeatSignin_LicensePastItsEndIsRefused(t *testing.T) {
+	f := newSeatFixture(t)
+	s := f.signIn(f.license.Email, "dev-a", "")
+	f.start(f.license.Email, "dev-b", "")
+	early := f.lastLink(f.owner()) // mailed before the end
+
+	ended := time.Now().Add(-60 * 24 * time.Hour)
+	if _, err := f.st.DB.NewRaw("UPDATE licenses SET status = ?, valid_until = ? WHERE id = ?",
+		model.StatusTrialing, ended, f.license.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.verify(s.DeviceSecret, "dev-a", ""); err == nil {
+		t.Error("a device signed in to an ended licence still verifies")
+	}
+	if early == "" {
+		t.Fatal("no link was mailed before the end")
+	}
+	if d, err := f.svc.Approve(f.ctx, early, "198.51.100.8"); err == nil && d.Status == model.SigninApproved {
+		t.Error("a link mailed before the end was approved after it")
+	}
+	f.start(f.license.Email, "dev-c", "")
+	if f.lastLink(f.owner()) != "" {
+		t.Error("an ended licence was mailed a sign-in link")
 	}
 }

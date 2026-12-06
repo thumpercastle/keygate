@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/tabloy/keygate/internal/model"
 	"github.com/tabloy/keygate/internal/service"
 	"github.com/tabloy/keygate/internal/store"
+	"github.com/tabloy/keygate/pkg/apperr"
 )
 
 // apiFixture is a store with two products, each with a plan and a
@@ -295,6 +297,15 @@ func TestWebhookSubscriptionValidated(t *testing.T) {
 	if code, out := f.call(h.UpdateWebhook, http.MethodPut, "/", `{"events":["bogus"]}`, nil, gin.Param{Key: "id", Value: whID}); code != http.StatusBadRequest {
 		t.Errorf("update to unknown event = %d %v, want 400", code, out)
 	}
+	if code, _ := f.call(h.DeleteWebhook, http.MethodDelete, "/", "", nil, gin.Param{Key: "id", Value: whID}); code != http.StatusNoContent {
+		t.Errorf("delete webhook = %d, want 204", code)
+	}
+	if code, _ := f.call(h.DeleteWebhook, http.MethodDelete, "/", "", nil, gin.Param{Key: "id", Value: whID}); code != http.StatusNotFound {
+		t.Errorf("delete missing webhook = %d, want 404", code)
+	}
+	if code, _ := f.call(h.DeleteWebhook, http.MethodDelete, "/", "", nil, gin.Param{Key: "id", Value: "no-such-webhook"}); code != http.StatusNotFound {
+		t.Errorf("delete unknown webhook = %d, want 404", code)
+	}
 }
 
 // The SDK endpoints refuse input that used to reach the database: an
@@ -436,5 +447,233 @@ func TestSettingsRefuseDeadKeysAndBadBranding(t *testing.T) {
 		if settingsWritable[key] {
 			t.Errorf("%s is writable but nothing reads it", key)
 		}
+	}
+}
+
+// A quota keeps its meter until the caller clears it, as creating
+// another type with one is refused; and a licence "moved" to the plan
+// it is on changes nothing, so nothing is recorded or announced.
+func TestNoOpEditsLeaveNothingBehind(t *testing.T) {
+	f := newAPIFixture(t)
+	h := &AdminHandler{Store: f.s, FeedURLTTL: time.Hour}
+	id := func(v string) gin.Param { return gin.Param{Key: "id", Value: v} }
+
+	code, out := f.call(h.CreateEntitlement, http.MethodPost, "/",
+		`{"plan_id":"`+f.planA.ID+`","feature":"calls","value_type":"quota","value":"100","quota_period":"monthly","stripe_meter_event_name":"api_calls"}`, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create metered quota = %d %v", code, out)
+	}
+	entID := out["data"].(map[string]any)["id"].(string)
+	// Still metered, a quota does not become another type: usage not yet
+	// sent would go with the meter. Cleared in the same request, it does.
+	if code, out := f.call(h.UpdateEntitlement, http.MethodPut, "/", `{"value_type":"bool","value":"true"}`, nil, id(entID)); code != http.StatusBadRequest {
+		t.Fatalf("metered quota to bool = %d %v, want 400", code, out)
+	}
+	if e, err := f.s.FindEntitlementByID(f.ctx, entID); err != nil || e.ValueType != "quota" || e.StripeMeterEventName != "api_calls" {
+		t.Fatalf("refused change left %+v, %v; want the metered quota", e, err)
+	}
+	if code, out := f.call(h.UpdateEntitlement, http.MethodPut, "/", `{"value_type":"bool","value":"true","stripe_meter_event_name":""}`, nil, id(entID)); code != http.StatusOK {
+		t.Fatalf("quota to bool with the meter cleared = %d %v", code, out)
+	}
+	if e, err := f.s.FindEntitlementByID(f.ctx, entID); err != nil || e.ValueType != "bool" || e.StripeMeterEventName != "" {
+		t.Fatalf("bool entitlement = %+v, %v; want no meter", e, err)
+	}
+
+	// The plan retyped since the licence was issued: the licence keeps
+	// the update period it has, as nothing is written.
+	if _, err := f.s.DB.NewRaw("UPDATE products SET feed_license_required = true WHERE id = ?", f.prodA.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET updates_until = now() + interval '30 days' WHERE id = ?", f.licA.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DB.NewRaw("UPDATE plans SET license_type = 'subscription' WHERE id = ?", f.licA.PlanID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := f.call(h.ChangeLicensePlan, http.MethodPost, "/", `{"plan_id":"`+f.licA.PlanID+`"}`, nil, id(f.licA.ID)); code != http.StatusOK {
+		t.Fatalf("change to the current plan = %d %v, want 200", code, out)
+	}
+	if got, err := f.s.FindLicenseByID(f.ctx, f.licA.ID); err != nil || got.UpdatesUntil == nil {
+		t.Fatalf("licence after a change to its own plan = %+v, %v; want its update period kept", got, err)
+	}
+	time.Sleep(300 * time.Millisecond) // audit lines are written in the background
+	var n int
+	if err := f.s.DB.NewRaw("SELECT count(*) FROM audit_logs WHERE entity_id = ? AND action = 'plan_changed'", f.licA.ID).Scan(f.ctx, &n); err != nil || n != 0 {
+		t.Fatalf("plan_changed audit lines for a change to the current plan = %d, %v; want 0", n, err)
+	}
+}
+
+// An addon taken off sale (active=false) is attached to no further
+// licence, nor enabled again where its attachment was switched off;
+// the licences that have it keep it.
+func TestInactiveAddonKeepsItsLicences(t *testing.T) {
+	f := newAPIFixture(t)
+	h := &AdminHandler{Store: f.s}
+	addon := &model.Addon{ProductID: f.prodA.ID, Name: "Retired", Slug: "retired-" + f.suffix, Feature: "retired",
+		ValueType: "bool", Value: "true", Active: true}
+	if err := f.s.CreateAddon(f.ctx, addon); err != nil {
+		t.Fatal(err)
+	}
+	other := &model.License{ProductID: f.prodA.ID, PlanID: f.planA.ID, Email: "other-addon-" + f.suffix + "@example.com",
+		LicenseKey: "KG-ADDON-OTHER-" + f.suffix, Status: model.StatusActive}
+	switched := &model.License{ProductID: f.prodA.ID, PlanID: f.planA.ID, Email: "switched-addon-" + f.suffix + "@example.com",
+		LicenseKey: "KG-ADDON-SWITCHED-" + f.suffix, Status: model.StatusActive}
+	for _, l := range []*model.License{other, switched} {
+		if err := f.s.CreateLicense(f.ctx, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(licID string) (int, map[string]any) {
+		return f.call(h.AddLicenseAddon, http.MethodPost, "/", `{"addon_id":"`+addon.ID+`"}`, nil, gin.Param{Key: "id", Value: licID})
+	}
+	for _, l := range []*model.License{f.licA, switched} {
+		if code, out := post(l.ID); code != http.StatusCreated {
+			t.Fatalf("attach while offered = %d %v", code, out)
+		}
+	}
+	if _, err := f.s.DB.NewRaw("UPDATE license_addons SET enabled = false WHERE license_id = ?", switched.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DB.NewRaw("UPDATE addons SET active = false WHERE id = ?", addon.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, out := post(other.ID); code != http.StatusConflict || errCode(out) != "ADDON_INACTIVE" {
+		t.Errorf("attach once off sale = %d %v, want 409 ADDON_INACTIVE", code, out)
+	}
+	if code, out := post(switched.ID); code != http.StatusConflict || errCode(out) != "ADDON_INACTIVE" {
+		t.Errorf("enable again once off sale = %d %v, want 409 ADDON_INACTIVE", code, out)
+	}
+	if code, out := post(f.licA.ID); code != http.StatusOK {
+		t.Errorf("asking again for a licence that has it = %d %v, want 200", code, out)
+	}
+	for lic, want := range map[*model.License]int{f.licA: 1, switched: 0, other: 0} {
+		addons, _, err := f.s.ListLicenseAddons(f.ctx, lic.ID, store.All)
+		if err != nil || len(addons) != want {
+			t.Errorf("enabled attachments of %s = %d (%v), want %d", lic.Email, len(addons), err, want)
+		}
+	}
+}
+
+// Reinstating lifts a suspension and nothing else. A licence whose
+// expiry and grace ran out meanwhile still does not work, and the
+// answer says so and what brings it back, rather than reading "active"
+// alone.
+func TestReinstateSaysWhenTheLicenceLapsedMeanwhile(t *testing.T) {
+	f := newAPIFixture(t)
+	h := &AdminHandler{Store: f.s}
+	reinstate := func(lic *model.License, validUntil string) map[string]any {
+		t.Helper()
+		if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = 'suspended', valid_until = "+validUntil+" WHERE id = ?", lic.ID).Exec(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		code, out := f.call(h.ReinstateLicense, http.MethodPost, "/", "", nil, gin.Param{Key: "id", Value: lic.ID})
+		if code != http.StatusOK {
+			t.Fatalf("reinstate = %d %v", code, out)
+		}
+		return out["data"].(map[string]any)
+	}
+	if d := reinstate(f.licA, "now() - interval '60 days'"); d["usable"] != false || d["notice"] == nil {
+		t.Errorf("reinstating a licence that lapsed while suspended = %v, want usable false with a notice", d)
+	}
+	if d := reinstate(f.licB, "now() + interval '30 days'"); d["usable"] != true || d["notice"] != nil {
+		t.Errorf("reinstating a licence within its term = %v, want usable true", d)
+	}
+}
+
+// A licence on a Stripe subscription is reinstated only once Stripe has
+// been read, and answers as the subscription leaves it: a Stripe that
+// cannot answer leaves it suspended, and one Stripe paused meanwhile
+// says so.
+func TestReinstateOfAStripeLicenceFollowsStripe(t *testing.T) {
+	f := newAPIFixture(t)
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = 'suspended', suspended_by = 'admin', suspended_at = now(), stripe_subscription_id = 'sub_follow_' || id WHERE id = ?", f.licA.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h := &AdminHandler{Store: f.s}
+	reinstate := func() (int, map[string]any) {
+		t.Helper()
+		return f.call(h.ReinstateLicense, http.MethodPost, "/", "", nil, gin.Param{Key: "id", Value: f.licA.ID})
+	}
+	status := func() string {
+		t.Helper()
+		var st string
+		if err := f.s.DB.NewRaw("SELECT status FROM licenses WHERE id = ?", f.licA.ID).Scan(f.ctx, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	// One that does not exist is a 404, not taken for a failed read.
+	if code, out := f.call(h.ReinstateLicense, http.MethodPost, "/", "", nil, gin.Param{Key: "id", Value: "no-such-license"}); code != http.StatusNotFound {
+		t.Fatalf("reinstate of a licence that does not exist = %d %v, want 404", code, out)
+	}
+
+	h.FollowSubscription = func(context.Context, *model.License) (func(context.Context) error, error) {
+		return nil, errors.New("stripe unreachable")
+	}
+	if code, out := reinstate(); code != http.StatusBadGateway || errCode(out) != "STRIPE_UNAVAILABLE" || status() != model.StatusSuspended {
+		t.Fatalf("Stripe unreachable: %d %v, licence %s; want 502 STRIPE_UNAVAILABLE and still suspended", code, out, status())
+	}
+	h.FollowSubscription = func(context.Context, *model.License) (func(context.Context) error, error) {
+		return nil, apperr.New(http.StatusConflict, "STRIPE_NOT_VISIBLE", "not visible")
+	}
+	if code, out := reinstate(); code != http.StatusConflict || errCode(out) != "STRIPE_NOT_VISIBLE" || status() != model.StatusSuspended {
+		t.Fatalf("subscription not visible: %d %v, licence %s; want 409 STRIPE_NOT_VISIBLE and still suspended", code, out, status())
+	}
+
+	// Paused in Stripe meanwhile: what the follow writes is the answer.
+	h.FollowSubscription = func(_ context.Context, lic *model.License) (func(context.Context) error, error) {
+		return func(ctx context.Context) error {
+			_, err := f.s.DB.NewRaw("UPDATE licenses SET status = 'suspended', suspended_by = 'stripe', suspended_at = now() WHERE id = ?", lic.ID).Exec(ctx)
+			return err
+		}, nil
+	}
+	code, out := reinstate()
+	if code != http.StatusOK {
+		t.Fatalf("reinstate = %d %v", code, out)
+	}
+	d := out["data"].(map[string]any)
+	if d["status"] != model.StatusSuspended || d["usable"] != false || !strings.Contains(fmt.Sprint(d["notice"]), "paused") {
+		t.Fatalf("paused in Stripe meanwhile: %v, want suspended, not usable, and a notice saying it is paused", d)
+	}
+
+	// Ended with its subscription: no expiry date can be set on it here,
+	// so the answer does not offer one.
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = 'canceled', suspended_by = NULL, suspended_at = NULL, canceled_at = now(), valid_until = now() - interval '1 hour' WHERE id = ?", f.licA.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	code, out = reinstate()
+	e, _ := out["error"].(map[string]any)
+	if code != http.StatusConflict || errCode(out) != "EXPIRY_PASSED" || !strings.Contains(fmt.Sprint(e["message"]), "unlink") {
+		t.Fatalf("ended with its subscription: %d %v, want 409 EXPIRY_PASSED saying to unlink", code, out)
+	}
+}
+
+// The seats a licence holds travel with it in both export formats.
+func TestExportCarriesQuantity(t *testing.T) {
+	f := newAPIFixture(t)
+	h := &AdminHandler{Store: f.s}
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET quantity = 7 WHERE id = ?", f.licA.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	export := func(format string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/admin/licenses/export?format="+format+"&product_id="+f.prodA.ID, nil)
+		h.ExportLicenses(c)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s export = %d: %s", format, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(export("json")), &rows); err != nil || len(rows) == 0 || rows[0]["quantity"] != float64(7) {
+		t.Fatalf("json export = %v, %v; want quantity 7", rows, err)
+	}
+	lines := strings.Split(strings.TrimSpace(export("csv")), "\n")
+	if !strings.HasSuffix(lines[0], ",quantity") || len(lines) < 2 || !strings.HasSuffix(strings.TrimSpace(lines[1]), ",7") {
+		t.Fatalf("csv export = %q, want a quantity column last holding 7", lines)
 	}
 }

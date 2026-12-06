@@ -62,11 +62,27 @@ func TestLicenseExpiringTemplate_TrialWordingAndDaysLeft(t *testing.T) {
 		}))
 	}
 	trial, paid := render(true), render(false)
-	if !strings.Contains(trial, "Trial Expiring Soon") || !strings.Contains(trial, "days remaining: 3") {
+	if !strings.Contains(trial, "Trial Ending Soon") || !strings.Contains(trial, "days remaining: 3") {
 		t.Fatalf("trial wording wrong:\n%s", trial)
 	}
 	if !strings.Contains(paid, "License Expiring Soon") || strings.Contains(paid, "trial") {
 		t.Fatalf("license wording wrong:\n%s", paid)
+	}
+}
+
+// The end of a trial says what became of the licence: carried on with
+// the fallback plan, named and escaped, or ended.
+func TestTrialExpiredTemplate_FallbackPlan(t *testing.T) {
+	s := newTemplateTestService()
+	render := func(fallback string) string {
+		return renderTemplate(tmplTrialExpired, s.templateData(map[string]any{"Product": "Acme App", "FallbackPlan": fallback}))
+	}
+	moved, ended := render("Free <b>tier</b>"), render("")
+	if !strings.Contains(moved, "carries on with the <strong>Free &lt;b&gt;tier&lt;/b&gt;</strong> plan") || !strings.Contains(moved, "that plan's limits now apply") {
+		t.Fatalf("moved wording wrong or unescaped:\n%s", moved)
+	}
+	if strings.Contains(ended, "carries on") || !strings.Contains(ended, "Subscribe to a paid plan") {
+		t.Fatalf("ended wording wrong:\n%s", ended)
 	}
 }
 
@@ -76,15 +92,15 @@ func TestValidateTemplate_RejectsRenderTimeErrors(t *testing.T) {
 	if _, err := template.New("t").Parse(bad); err != nil {
 		t.Fatalf("precondition: should parse: %v", err)
 	}
-	if ValidateTemplate(bad) == nil {
+	if ValidateTemplate("license_created", bad) == nil {
 		t.Fatal("a template that fails at render time was accepted")
 	}
-	if err := ValidateTemplate(tmplLicenseCreated); err != nil {
+	if err := ValidateTemplate("license_created", tmplLicenseCreated); err != nil {
 		t.Fatalf("the default template was rejected: %v", err)
 	}
 	// A misspelt variable would render as nothing: the key missing from
 	// the licence email.
-	if ValidateTemplate(`<p>{{.LicenceKey}}</p>`) == nil {
+	if ValidateTemplate("license_created", `<p>{{.LicenceKey}}</p>`) == nil {
 		t.Fatal("a template naming an unknown variable was accepted")
 	}
 	// Every built-in template passes, so one copied into the editor and
@@ -96,7 +112,7 @@ func TestValidateTemplate_RejectsRenderTimeErrors(t *testing.T) {
 		"license_suspended": tmplLicenseSuspended, "payment_failed": tmplPaymentFailed,
 		"license_expired": tmplLicenseExpired, "trial_expired": tmplTrialExpired,
 	} {
-		if err := ValidateTemplate(src); err != nil {
+		if err := ValidateTemplate(name, src); err != nil {
 			t.Errorf("built-in %s template rejected: %v", name, err)
 		}
 	}
@@ -116,5 +132,15 @@ func TestRenderEmail_FallsBackToDefault(t *testing.T) {
 	_, body := e.RenderLicenseCreated("Acme", "Pro", "KG-REAL-KEY", "https://example.com/dl")
 	if strings.Contains(body, "{{") || !strings.Contains(body, "KG-REAL-KEY") {
 		t.Fatalf("broken custom template not replaced by the default:\n%s", body)
+	}
+}
+
+// The admin invite links to BASE_URL's login page, not to whatever host
+// the inviting request came through.
+func TestRenderAdminInvite_LoginURL(t *testing.T) {
+	s := newTemplateTestService()
+	subject, body := s.RenderAdminInvite("Acme", "Owner", "admin")
+	if subject != "You've been added to Acme" || !strings.Contains(body, `https://licenses.example.com/login`) {
+		t.Fatalf("subject %q, body:\n%s", subject, body)
 	}
 }

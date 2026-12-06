@@ -26,15 +26,27 @@ func TestPreviewEmailTemplate(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &out)
 		return w.Code, out
 	}
-	code, out := call(`{"key":"otp_code","template":"{{define \"subject\"}}Code {{.Code}}{{end}}<p>{{.Code}}</p>"}`)
+	// A body's own {{define "subject"}} still sets the subject; a secret
+	// such as the code never reaches a subject line.
+	code, out := call(`{"key":"login_code","template":"{{define \"subject\"}}Your code {{.Code}}{{end}}<p>{{.Code}}</p>"}`)
 	data, _ := out["data"].(map[string]any)
-	if code != http.StatusOK || data["subject"] != "Code 123456" || !strings.Contains(data["html"].(string), "<p>123456</p>") {
+	if code != http.StatusOK || data["subject"] != "Your code" || !strings.Contains(data["html"].(string), "<p>482913</p>") {
 		t.Fatalf("preview = %d %v", code, out)
+	}
+	// A draft subject from the editor's subject field wins, and is
+	// checked as a saved one is: a secret variable is refused.
+	code, out = call(`{"key":"login_code","template":"<p>{{.Code}}</p>","subject":"Draft for {{.SiteName}}site"}`)
+	data, _ = out["data"].(map[string]any)
+	if code != http.StatusOK || data["subject"] != "Draft for site" {
+		t.Fatalf("preview with a draft subject = %d %v", code, out)
+	}
+	if code, _ := call(`{"key":"login_code","subject":"Code {{.Code}}"}`); code != http.StatusBadRequest {
+		t.Errorf("subject with a secret: %d, want 400", code)
 	}
 	if code, _ := call(`{"key":"nope"}`); code != http.StatusBadRequest {
 		t.Errorf("unknown email: %d, want 400", code)
 	}
-	if code, _ := call(`{"key":"otp_code","template":"{{.Missing}}"}`); code != http.StatusBadRequest {
+	if code, _ := call(`{"key":"login_code","template":"{{.Missing}}"}`); code != http.StatusBadRequest {
 		t.Errorf("broken template: %d, want 400", code)
 	}
 }
@@ -64,13 +76,13 @@ func TestSendTestEmailTemplate(t *testing.T) {
 	if code, _ := call(`{}`, "admin@example.com"); code != http.StatusBadRequest {
 		t.Errorf("no key: %d, want 400", code)
 	}
-	if code, _ := call(`{"key":"otp_code"}`, ""); code != http.StatusBadRequest {
+	if code, _ := call(`{"key":"login_code"}`, ""); code != http.StatusBadRequest {
 		t.Errorf("no recipient and no session email: %d, want 400", code)
 	}
-	if code, _ := call(`{"key":"otp_code","to":"not-an-email"}`, "admin@example.com"); code != http.StatusBadRequest {
+	if code, _ := call(`{"key":"login_code","to":"not-an-email"}`, "admin@example.com"); code != http.StatusBadRequest {
 		t.Errorf("bad address: %d, want 400", code)
 	}
-	if code, ec := call(`{"key":"otp_code"}`, "admin@example.com"); code != http.StatusServiceUnavailable || ec != "EMAIL_NOT_CONFIGURED" {
+	if code, ec := call(`{"key":"login_code"}`, "admin@example.com"); code != http.StatusServiceUnavailable || ec != "EMAIL_NOT_CONFIGURED" {
 		t.Errorf("email not set up: %d %s, want 503 EMAIL_NOT_CONFIGURED", code, ec)
 	}
 }

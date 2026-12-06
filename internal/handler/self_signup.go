@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/tabloy/keygate/internal/license"
 	"github.com/tabloy/keygate/internal/model"
 	"github.com/tabloy/keygate/internal/service"
 	"github.com/tabloy/keygate/internal/store"
@@ -182,11 +181,16 @@ func (h *AuthHandler) SignupVerify(c *gin.Context) {
 	if plan.LicenseType == "trial" {
 		status = model.StatusTrialing
 	}
+	key, err := h.Store.NewLicenseKey(c, plan.ProductID)
+	if err != nil {
+		response.Internal(c, err)
+		return
+	}
 	l := &model.License{
 		ProductID:       plan.ProductID,
 		PlanID:          plan.ID,
 		Email:           email,
-		LicenseKey:      license.GenerateKey(""),
+		LicenseKey:      key,
 		Status:          status,
 		UpdatesTermsSet: true,
 	}
@@ -270,7 +274,9 @@ func (h *AuthHandler) SignupVerify(c *gin.Context) {
 		response.Internal(c, errors.New("licence created but sign-in failed"))
 		return
 	}
-	h.startSession(c, user)
+	if !h.startSession(c, user) {
+		return
+	}
 	response.Created(c, gin.H{"status": "created", "license_id": l.ID})
 }
 
@@ -286,7 +292,9 @@ func (h *AuthHandler) signInExisting(c *gin.Context, email string, l *model.Lice
 		response.Internal(c, err)
 		return
 	}
-	h.startSession(c, user)
+	if !h.startSession(c, user) {
+		return
+	}
 	response.OK(c, gin.H{
 		"status": "existing", "license_id": l.ID,
 		"license_status": l.Status, "license_usable": service.LicenseUsable(l) == nil,

@@ -25,3 +25,25 @@ func TestMaxActivationsForLicenseUsesEffectiveLimit(t *testing.T) {
 		})
 	}
 }
+
+// A member sees their own devices: those their member key activated and
+// those they signed in to by email (bound by seat_email, no seat_id),
+// never the owner's or another member's.
+func TestOwnDevices_IncludesEmailSignedInDevices(t *testing.T) {
+	seat := &model.Seat{ID: "seat-m", Email: "Member@Example.com"}
+	rows := []*model.Activation{
+		{ID: "key-pc", SeatID: "seat-m"},
+		{ID: "signin-pc", SeatEmail: "member@example.com"},
+		{ID: "owner-pc", SeatEmail: "owner@example.com"},
+		{ID: "other-pc", SeatID: "seat-o"},
+		{ID: "owner-key-pc"},
+	}
+	got := OwnDevices(rows, seat)
+	if len(got) != 2 || got[0].ID != "key-pc" || got[1].ID != "signin-pc" {
+		ids := []string{}
+		for _, a := range got {
+			ids = append(ids, a.ID)
+		}
+		t.Fatalf("member's devices = %v, want [key-pc signin-pc]", ids)
+	}
+}

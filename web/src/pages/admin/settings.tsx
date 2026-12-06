@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpCircle, Check, RefreshCw, Send, Shield, Trash2, UserPlus } from "lucide-react"
-import { useEffect, useState } from "react"
+import { type SetStateAction, useEffect, useState } from "react"
 import { DEFAULT_REMINDER_DAYS, ReminderDaysInput } from "@/components/reminder-days-input"
 import { showToast } from "@/components/toast"
 import {
@@ -22,7 +22,8 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useAuth } from "@/hooks/use-auth"
-import { useI18n } from "@/i18n"
+import { SITE_CONFIG_KEY } from "@/hooks/use-site-config"
+import { isLocale, localeOptions, useI18n } from "@/i18n"
 import { admin } from "@/lib/api"
 import EmailTemplatesManager from "@/pages/admin/email-templates"
 
@@ -79,7 +80,8 @@ const EMAIL_NOTIFY_KEYS: EmailNotifyKey[] = EMAIL_NOTIFY_GROUPS.flatMap((g) => g
 // the customer cancels, license.canceled only when the period ends.)
 const EMAIL_NOTIFY_WEBHOOK: Partial<Record<EmailNotifyKind, string>> = {
   license_expired: "license.expired",
-  trial_expired: "license.expired",
+  // A trial that moves to its plan's fallback gets this email too.
+  trial_expired: "license.expired, plan.changed (trial_ended)",
   license_suspended: "license.suspended",
   plan_changed: "plan.changed",
   payment_failed: "license.payment_failed",
@@ -140,18 +142,26 @@ export default function SettingsPage() {
     queryFn: admin.getSettings,
   })
 
-  const [form, setForm] = useState<Record<string, string>>({})
+  const [{ form, baseline }, setDraft] = useState<{
+    form: Record<string, string>
+    baseline: Record<string, string>
+  }>({ form: {}, baseline: {} })
+  const setForm = (update: SetStateAction<Record<string, string>>) =>
+    setDraft((previous) => ({
+      ...previous,
+      form: typeof update === "function" ? update(previous.form) : update,
+    }))
 
   useEffect(() => {
     if (!data?.settings) return
-    // Re-seed from the server only when the form has no unsaved edits.
-    // A background refetch — most of all the one clearing a secret
-    // triggers, which flips secrets_set and so changes the query data —
-    // would otherwise overwrite the whole form and silently discard any
-    // field the admin has edited but not yet saved.
-    setForm((prev) => {
-      const dirty = FORM_KEYS.some((k) => k in prev && effective(k, prev[k]) !== effective(k, data.settings[k]))
-      return dirty ? prev : data.settings
+    setDraft((previous) => {
+      const next = { ...data.settings }
+      for (const key of FORM_KEYS) {
+        if (key in previous.form && effective(key, previous.form[key]) !== effective(key, previous.baseline[key])) {
+          next[key] = previous.form[key]
+        }
+      }
+      return { form: next, baseline: data.settings }
     })
   }, [data])
 
@@ -162,7 +172,7 @@ export default function SettingsPage() {
   // incompatible build has since switched off.
   const changedSettings = () => {
     const changed = Object.fromEntries(
-      FORM_KEYS.filter((k) => k in form && effective(k, form[k]) !== effective(k, data?.settings?.[k])).map((k) => [
+      FORM_KEYS.filter((k) => k in form && effective(k, form[k]) !== effective(k, baseline[k])).map((k) => [
         k,
         form[k],
       ]),
@@ -184,6 +194,8 @@ export default function SettingsPage() {
     mutationFn: () => admin.updateSettings(changedSettings()),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin", "settings"] })
+      // Name, logo, colour and language show everywhere at once.
+      qc.invalidateQueries({ queryKey: SITE_CONFIG_KEY })
       // Secrets are write-only: the API never returns them, so replacing
       // one leaves the settings response byte-identical and the [data]
       // effect (guarded by structural sharing) never re-seeds the form.
@@ -235,6 +247,7 @@ export default function SettingsPage() {
     data: updateData,
     refetch: recheckUpdate,
     isFetching: updateChecking,
+    isError: updateRequestFailed,
   } = useQuery({
     queryKey: ["admin", "update-check"],
     queryFn: admin.checkUpdate,
@@ -324,13 +337,16 @@ export default function SettingsPage() {
                 </div>
                 <div className="space-y-2">
                   <Label>{t("settings.language")}</Label>
-                  <Select value={locale} onValueChange={(v) => setLocale(v as "en" | "zh")}>
+                  <Select value={locale} onValueChange={(v) => isLocale(v) && setLocale(v)}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="en">English</SelectItem>
-                      <SelectItem value="zh">中文</SelectItem>
+                      {localeOptions.map((l) => (
+                        <SelectItem key={l.code} value={l.code}>
+                          {l.name}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">{t("settings.languageDesc")}</p>
@@ -743,7 +759,14 @@ export default function SettingsPage() {
                   {t("settings.checkUpdate")}
                 </Button>
 
-                {updateData &&
+                {/* A check that could not reach GitHub knows nothing about
+                    the latest version: say so, never "up to date". */}
+                {updateRequestFailed || updateData?.error ? (
+                  <span role="alert" className="text-sm text-destructive">
+                    {t("settings.updateCheckFailed")}
+                  </span>
+                ) : (
+                  updateData &&
                   (updateData.available ? (
                     <div className="flex items-center gap-2 bg-blue-50 text-blue-800 rounded-lg px-4 py-2 text-sm">
                       <ArrowUpCircle className="h-4 w-4" />
@@ -764,7 +787,8 @@ export default function SettingsPage() {
                       <Check className="h-4 w-4" />
                       {t("settings.upToDate")}
                     </span>
-                  ))}
+                  ))
+                )}
               </div>
 
               {updateData?.changelog && updateData.available && (

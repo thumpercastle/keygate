@@ -1,5 +1,11 @@
 # Spec: per-seat quantity for subscription plans
 
+> **Superseded.** Upstream shipped its own per-seat plans (migration
+> `20261027_per_seat_quantity`, `Plan.Limits`, the portal's preview-then-change
+> flow). This fork now uses upstream's implementation; this document is kept
+> for history only. What remains of it is the owner's released seat
+> (`owner_seat_released`), which adds one place to the seat limit.
+
 Upstream discussion: https://github.com/tabloy/keygate/issues/41
 Base: upstream `main` @ `4c27a4d` (v0.1.13)
 

@@ -535,28 +535,6 @@ func (s *Store) RotateDeviceSecret(ctx context.Context, activationID, presentedH
 
 // ─── Seat removal ───
 
-// RemoveSeatAndDevices removes a seat and signs out every device it
-// holds, in one transaction. Returns the activations it deleted.
-func (s *Store) RemoveSeatAndDevices(ctx context.Context, seatID string) ([]*model.Activation, error) {
-	var removed []*model.Activation
-	err := RunInTx(ctx, s.DB, func(ctx context.Context, tx bun.Tx) error {
-		seat := new(model.Seat)
-		if err := tx.NewSelect().Model(seat).Where("id = ?", seatID).For("UPDATE").Scan(ctx); err != nil {
-			return err
-		}
-		if _, err := tx.NewUpdate().Model((*model.Seat)(nil)).
-			Set("removed_at = ?", time.Now()).
-			Where("id = ? AND removed_at IS NULL", seatID).Exec(ctx); err != nil {
-			return err
-		}
-		return tx.NewDelete().Model(&removed).
-			Where("license_id = ? AND seat_email = ?", seat.LicenseID, normalizeEmail(seat.Email)).
-			Returning("*").
-			Scan(ctx)
-	})
-	return removed, err
-}
-
 // ReleaseOwnerSeat sets whether the licence owner gives up their seat.
 // Releasing it signs out the owner's devices; the owner's address no
 // longer holds a seat from then on.

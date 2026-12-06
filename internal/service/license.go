@@ -18,9 +18,12 @@ import (
 )
 
 // FailureTracker tracks failed authentication attempts for brute-force protection.
+//
+// Failures are counted per address and only age out with the window: a
+// success does not clear them. A caller holding one valid key could
+// otherwise verify it between guesses and never be locked out.
 type FailureTracker interface {
 	RecordFailure(key string)
-	RecordSuccess(key string)
 	IsBlocked(key string) (bool, time.Duration)
 }
 
@@ -120,6 +123,9 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 	if err := s.assertUsable(lic); err != nil {
 		return nil, err
 	}
+	if err := seatPaused(lic); err != nil {
+		return nil, err
+	}
 	if err := refuseFloating(lic); err != nil {
 		return nil, err
 	}
@@ -132,14 +138,20 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 			"this license is activated by signing in with a seat email, not with the key")
 	}
 
-	if existing, err := s.store.FindActivation(ctx, lic.ID, in.Identifier); err == nil {
-		// A seat-bound activation is only renewed through seat
-		// verify, which checks the device secret, fingerprint and
-		// sign-in age. Handing out a token here would skip all three.
-		if existing.SeatBound() {
-			return nil, apperr.Conflict("SEAT_BOUND_DEVICE",
-				"this device is signed in with a seat; it cannot also be activated with the key")
-		}
+	// A device already activated with this key, or asked about with the
+	// licence's key, which manages every device, needs nothing more. A
+	// member's key on anyone else's device is decided under the lock
+	// below: refused, unless the device predates members' keys and so
+	// moves to them (see Store.ActivateForKey).
+	//
+	// A seat-bound activation is only renewed through seat verify,
+	// which checks the device secret, fingerprint and sign-in age; no
+	// key hands out a token for it, the licence's own included.
+	seatID := keySeatID(lic)
+	if existing, err := s.store.FindActivation(ctx, lic.ID, in.Identifier); err == nil && existing.SeatBound() {
+		return nil, apperr.Conflict("SEAT_BOUND_DEVICE",
+			"this device is signed in with a seat; it cannot also be activated with the key")
+	} else if err == nil && (seatID == "" || existing.SeatID == seatID) {
 		_ = s.store.TouchActivation(ctx, existing.ID)
 		middleware.LicenseActivations.WithLabelValues(lic.ProductID, "already_activated").Inc()
 		token, _, err := s.signToken(ctx, lic, in.Identifier)
@@ -157,9 +169,19 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 	act := &model.Activation{
 		LicenseID: lic.ID, Identifier: in.Identifier,
 		IdentifierType: in.IdentifierType, Label: in.Label,
-		IPAddress: in.IPAddress,
+		IPAddress: in.IPAddress, SeatID: seatID,
 	}
-	if err := s.store.ActivateWithinLimit(ctx, act, max); err != nil {
+	if err := s.store.ActivateForKey(ctx, act, max, in.LicenseKey); err != nil {
+		// The key was cleared after it was looked up: the member was
+		// removed, or the licence's key changed. Answered as a key
+		// that does not exist, which it now is.
+		if errors.Is(err, store.ErrKeyRevoked) {
+			return nil, licenseNotFound()
+		}
+		if errors.Is(err, store.ErrDeviceHeld) {
+			return nil, apperr.Conflict("DEVICE_HELD",
+				"this device is activated with another key on this license; the license owner can remove it in the portal")
+		}
 		// The machine already held a slot. The read above missed it
 		// because it ran outside the transaction, so this is the same
 		// answer that read would have given: a repeat activation is
@@ -170,6 +192,13 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 					"this device is signed in with a seat; it cannot also be activated with the key")
 			}
 			_ = s.store.TouchActivation(ctx, act.ID)
+			if errors.Is(err, store.ErrDeviceMoved) {
+				s.store.Audit(ctx, &model.AuditLog{
+					Entity: "license", EntityID: lic.ID, Action: "device_moved_to_member",
+					ActorType: "sdk", IPAddress: in.IPAddress,
+					Changes: map[string]any{"identifier": in.Identifier, "seat_id": seatID},
+				})
+			}
 			middleware.LicenseActivations.WithLabelValues(lic.ProductID, "already_activated").Inc()
 			token, _, terr := s.signToken(ctx, lic, in.Identifier)
 			if terr != nil {
@@ -197,10 +226,6 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 		ActorType: "sdk", IPAddress: in.IPAddress,
 		Changes: map[string]any{"identifier": in.Identifier, "type": in.IdentifierType, "label": in.Label},
 	})
-
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
-	}
 
 	s.logger.Info("license activated",
 		"license_id", lic.ID, "identifier", in.Identifier, "type", in.IdentifierType)
@@ -231,12 +256,16 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 // answered from here — and a plain 404 tells a client nothing about
 // the wall it has just walked into, so it comes straight back.
 func (s *LicenseService) recordFailure(ip string) *apperr.AppError {
-	if s.failures == nil {
+	return recordAddressFailure(s.failures, ip)
+}
+
+func recordAddressFailure(failures FailureTracker, ip string) *apperr.AppError {
+	if failures == nil {
 		return nil
 	}
 	key := middleware.FailureKeyIP(ip)
-	s.failures.RecordFailure(key)
-	if blocked, retryAfter := s.failures.IsBlocked(key); blocked {
+	failures.RecordFailure(key)
+	if blocked, retryAfter := failures.IsBlocked(key); blocked {
 		return lockedOut(retryAfter)
 	}
 	return nil
@@ -319,7 +348,7 @@ func (s *LicenseService) Verify(ctx context.Context, in VerifyInput) (*VerifyRes
 	// non-existent-key path returns, so the endpoint can't be used to probe
 	// which license_key strings are real. Paid users learn lifecycle state
 	// via email + the (session-auth) portal, not via this routine call.
-	if err := s.assertUsable(lic); err != nil {
+	if err := firstErr(s.assertUsable(lic), seatPaused(lic)); err != nil {
 		locked := s.recordFailure(in.IPAddress)
 		middleware.LicenseVerifications.WithLabelValues(lic.ProductID, "unusable").Inc()
 		if locked != nil {
@@ -333,8 +362,16 @@ func (s *LicenseService) Verify(ctx context.Context, in VerifyInput) (*VerifyRes
 	}
 
 	act, err := s.store.FindActivation(ctx, lic.ID, in.Identifier)
+	// A member's key vouches only for that member's devices, as it
+	// activates and releases only those; the licence's own key for any.
+	// A device on the licence's key answers the same: one from before
+	// members had keys moves to the member on their activate, any other
+	// is refused there with DEVICE_HELD (see Store.ActivateForKey).
+	if err == nil && lic.KeySeat != nil && act.SeatID != lic.KeySeat.ID {
+		err = sql.ErrNoRows
+	}
 	// A seat-bound activation is verified with its device secret
-	// (seat verify), never with the key; and once a plan requires seat
+	// (seat verify), never with a key; and once a plan requires seat
 	// sign-in, the key's remaining activations stop verifying too.
 	if err == nil && (act.SeatBound() || (lic.Plan != nil && lic.Plan.RequireSeatSignin)) {
 		err = sql.ErrNoRows
@@ -347,10 +384,6 @@ func (s *LicenseService) Verify(ctx context.Context, in VerifyInput) (*VerifyRes
 		return nil, licenseNotFound()
 	}
 	_ = s.store.TouchActivation(ctx, act.ID)
-
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
-	}
 
 	planName := ""
 	if lic.Plan != nil {
@@ -432,7 +465,12 @@ func (s *LicenseService) Deactivate(ctx context.Context, in DeactivateInput) err
 	}
 
 	act, err := s.store.FindActivation(ctx, lic.ID, in.Identifier)
-	// The key cannot sign a seat holder's device out; that takes the
+	// A member's key releases only that member's devices; the licence's
+	// own key releases any.
+	if err == nil && lic.KeySeat != nil && act.SeatID != lic.KeySeat.ID {
+		err = sql.ErrNoRows
+	}
+	// No key can sign a seat holder's device out; that takes the
 	// device secret (seat deactivate) or the portal.
 	if err == nil && act.SeatBound() {
 		err = sql.ErrNoRows
@@ -445,11 +483,11 @@ func (s *LicenseService) Deactivate(ctx context.Context, in DeactivateInput) err
 	}
 
 	if err := s.store.DeleteActivation(ctx, act.ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Released meanwhile by another call, which reports it.
+			return licenseNotFound()
+		}
 		return apperr.Internal(err)
-	}
-
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
 	}
 
 	s.store.Audit(ctx, &model.AuditLog{
@@ -470,6 +508,15 @@ func (s *LicenseService) Deactivate(ctx context.Context, in DeactivateInput) err
 }
 
 // ─── Helpers ───
+
+// keySeatID is the member whose own key found the licence, or "" for
+// the licence's key (see Store.FindLicenseByKey).
+func keySeatID(lic *model.License) string {
+	if lic.KeySeat == nil {
+		return ""
+	}
+	return lic.KeySeat.ID
+}
 
 // licenseNotFound returns a generic 404 used for unauthenticated public
 // SDK responses. We deliberately do NOT distinguish between
@@ -496,8 +543,9 @@ func licenseNotFound() error {
 //
 //   - capability == "": skip the capability check
 //   - usabilityRequired == false: skip the lifecycle check (use for
-//     read-only endpoints that should still respond to suspended
-//     licenses; today every caller passes true)
+//     endpoints that must still work on a suspended or lapsed license:
+//     listing seats, and removing one so a renewal does not restore
+//     access)
 //
 // Admin endpoints (session-authenticated) MUST NOT use this helper —
 // they need specific reasons (LICENSE_EXPIRED, INCOMPATIBLE_PRODUCT_TYPE,
@@ -518,10 +566,32 @@ func loadLicenseForSDK(ctx context.Context, st *store.Store, key, productID, cap
 			return nil, licenseNotFound()
 		}
 	}
-	if usabilityRequired && !IsLicenseUsable(lic) {
+	if usabilityRequired && (!IsLicenseUsable(lic) || lic.KeySeatPaused) {
 		return nil, licenseNotFound()
 	}
 	return lic, nil
+}
+
+// seatPaused refuses a member's key while the member is paused: the
+// licence holds more people than seats, and they joined beyond the limit
+// (see Store.SeatPaused). The owner frees a place, by removing a member
+// or adding seats, and the key works again.
+func seatPaused(lic *model.License) error {
+	if lic.KeySeat != nil && lic.KeySeatPaused {
+		return apperr.New(403, "SEAT_PAUSED",
+			"this member's seat is paused: the license has more people than seats; the owner can remove a member or add seats")
+	}
+	return nil
+}
+
+// firstErr is the first of errs that is not nil.
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // requireProductCapability is the central guard for product-type
@@ -583,15 +653,15 @@ func (s *LicenseService) assertUsable(lic *model.License) error {
 	}
 }
 
+// maxActivations is how many devices the licence holds: its plan's, or
+// for a plan sold per seat that many for each seat it is paid for.
 func (s *LicenseService) maxActivations(lic *model.License) int {
-	return lic.EffectiveLimits().Activations.Value
+	_, activations := lic.Limits()
+	return activations
 }
 
 func (s *LicenseService) graceDays(lic *model.License) int {
-	if lic.Plan != nil {
-		return lic.Plan.GraceDays
-	}
-	return 7
+	return lic.GraceDays()
 }
 
 // effectiveGraceDays is the grace this licence actually gets, which is
@@ -646,7 +716,7 @@ func (s *LicenseService) signToken(ctx context.Context, lic *model.License, iden
 func (s *LicenseService) signTokenWith(ctx context.Context, lic *model.License, identifier string, seat *seatClaims) (string, map[string]any, error) {
 	now := s.timeNow()
 
-	ents, err := licenseFeatures(ctx, s.store, lic)
+	ents, err := LicenseFeatures(ctx, s.store, lic)
 	if err != nil {
 		return "", nil, err
 	}

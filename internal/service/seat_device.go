@@ -510,9 +510,6 @@ func (s *SeatDeviceService) Verify(ctx context.Context, in SeatVerifyInput) (*Se
 		}
 		return nil, apperr.Internal(err)
 	}
-	if s.failures != nil {
-		s.failures.RecordSuccess(middleware.FailureKeyIP(in.IPAddress))
-	}
 	middleware.LicenseVerifications.WithLabelValues(lic.ProductID, "valid").Inc()
 	return s.session(ctx, lic, act, seatID, secret)
 }
@@ -634,12 +631,6 @@ func (e *EmailService) SendDesktopSignin(to, productName, deviceLabel, link stri
 	if deviceLabel != "" {
 		device = deviceLabel
 	}
-	subject, body := e.renderParts("desktop_signin", "Sign in to "+productName, map[string]any{
-		"Product": productName, "Device": device, "Link": link,
-	})
-	go func() {
-		if err := e.Send(to, subject, body); err != nil {
-			e.logger.Error("desktop sign-in email delivery failed", "to", to, "error", err)
-		}
-	}()
+	subject, body := e.RenderDesktopSignin(productName, device, link)
+	e.sendAsync(to, subject, body)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -84,9 +85,21 @@ func (h *WebhookAdminHandler) CreateWebhook(c *gin.Context) {
 		Active:    true,
 	}
 	if err := h.Store.CreateWebhook(c, w); err != nil {
+		if store.IsForeignKeyViolation(err) {
+			// The product was deleted after it was checked.
+			response.NotFound(c, "product not found")
+			return
+		}
 		response.Internal(c, err)
 		return
 	}
+	// Where licence events are sent is worth a record; the secret is not
+	// written down, nor the URL's path and query, which may carry a token.
+	h.Store.Audit(c, &model.AuditLog{
+		Entity: "webhook", EntityID: w.ID, Action: "created",
+		ActorType: "admin", ActorID: adminID(c), IPAddress: c.ClientIP(), ProductID: w.ProductID,
+		Changes: map[string]any{"target": webhookTarget(w.URL), "events": w.Events},
+	})
 
 	response.Created(c, gin.H{
 		"id":         w.ID,
@@ -125,31 +138,66 @@ func (h *WebhookAdminHandler) UpdateWebhook(c *gin.Context) {
 		}
 		w.URL = *req.URL
 	}
+	var columns []string
+	if req.URL != nil {
+		columns = append(columns, "url")
+	}
 	if req.Events != nil {
 		if !validWebhookEvents(c, req.Events) {
 			return
 		}
 		w.Events = req.Events
+		columns = append(columns, "events")
 	}
 	if req.Active != nil {
 		w.Active = *req.Active
+		columns = append(columns, "active")
 	}
-	if err := h.Store.UpdateWebhook(c, w); err != nil {
+	if err := h.Store.UpdateWebhook(c, w, columns...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			response.NotFound(c, "webhook not found")
+			return
+		}
 		response.Internal(c, err)
 		return
 	}
+	h.Store.Audit(c, &model.AuditLog{
+		Entity: "webhook", EntityID: w.ID, Action: "updated",
+		ActorType: "admin", ActorID: adminID(c), IPAddress: c.ClientIP(), ProductID: w.ProductID,
+		Changes: map[string]any{"target": webhookTarget(w.URL), "events": w.Events, "active": w.Active},
+	})
 	response.OK(c, w)
 }
 
 func (h *WebhookAdminHandler) DeleteWebhook(c *gin.Context) {
-	if _, ok := h.checkWebhookScope(c, c.Param("id")); !ok {
+	w, ok := h.checkWebhookScope(c, c.Param("id"))
+	if !ok {
 		return
 	}
 	if err := h.Store.DeleteWebhook(c, c.Param("id")); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			response.NotFound(c, "webhook not found")
+			return
+		}
 		response.Internal(c, err)
 		return
 	}
+	h.Store.Audit(c, &model.AuditLog{
+		Entity: "webhook", EntityID: w.ID, Action: "deleted",
+		ActorType: "admin", ActorID: adminID(c), IPAddress: c.ClientIP(), ProductID: w.ProductID,
+		Changes: map[string]any{"target": webhookTarget(w.URL)},
+	})
 	response.NoContent(c)
+}
+
+// webhookTarget is a webhook URL as an audit line keeps it: scheme and
+// host only.
+func webhookTarget(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // checkWebhookScope blocks a product-scoped api_key from reaching
@@ -247,7 +295,9 @@ func (h *WebhookAdminHandler) ResendDelivery(c *gin.Context) {
 	}
 	fresh, err := h.Webhook.Redispatch(c, deliveryID)
 	if err != nil {
-		if err == service.ErrWebhookDeliveryNotResendable {
+		// Deleted between the check in Redispatch and the new delivery's
+		// insert: the same answer as deleted before it.
+		if err == service.ErrWebhookDeliveryNotResendable || store.IsForeignKeyViolation(err) {
 			response.Err(c, 409, "NOT_RESENDABLE",
 				"webhook is deleted or inactive — re-enable it before resending")
 			return
@@ -276,6 +326,11 @@ func (h *WebhookAdminHandler) TestWebhook(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, service.ErrWebhookInactive) {
 			response.Err(c, http.StatusConflict, "WEBHOOK_INACTIVE", "enable the webhook before testing it")
+			return
+		}
+		if store.IsForeignKeyViolation(err) {
+			// Deleted while the test was being sent.
+			response.NotFound(c, "webhook not found")
 			return
 		}
 		response.Internal(c, err)

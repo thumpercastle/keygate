@@ -304,9 +304,18 @@ func (s *Store) GetAnalyticsSummary(ctx context.Context, f AnalyticsFilter) (*An
 		return nil, err
 	}
 
+	// The average is over the licences whose devices were counted. With
+	// a status picked those are the licences in that status, not the
+	// total above, which leaves the status filter out.
+	licenses := result.Total
+	if f.Status != "" {
+		if licenses, err = licenseSubquery(s, f).Count(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var avgActivations float64
-	if result.Total > 0 {
-		avgActivations = float64(activations) / float64(result.Total)
+	if licenses > 0 {
+		avgActivations = float64(activations) / float64(licenses)
 	}
 
 	return &AnalyticsSummary{
@@ -429,30 +438,62 @@ func (s *Store) GetActivationTrend(ctx context.Context, productID string, from, 
 	return out, err
 }
 
+// TakeSnapshot saves the day's counts for a product. A day is taken
+// once (TakeMissingSnapshots skips a day that has a snapshot), so a
+// count that fails must not be saved as a zero: it would stand as that
+// day's figure for good. On any error nothing is saved, and the next
+// hourly run takes the day again.
 func (s *Store) TakeSnapshot(ctx context.Context, productID string, date time.Time) error {
 	dateOnly := date.Truncate(24 * time.Hour)
 	nextDay := dateOnly.Add(24 * time.Hour)
 
-	total, _ := s.DB.NewSelect().Model((*model.License)(nil)).
-		Where("product_id = ?", productID).Count(ctx)
-	active, _ := s.DB.NewSelect().Model((*model.License)(nil)).
-		Where("product_id = ? AND status = 'active'", productID).Count(ctx)
-	newLic, _ := s.DB.NewSelect().Model((*model.License)(nil)).
-		Where("product_id = ? AND created_at >= ? AND created_at < ?", productID, dateOnly, nextDay).Count(ctx)
-	churned, _ := s.DB.NewSelect().Model((*model.License)(nil)).
-		Where("product_id = ? AND status IN ('canceled','expired') AND updated_at >= ? AND updated_at < ?", productID, dateOnly, nextDay).Count(ctx)
-	activations, _ := s.DB.NewSelect().Model((*model.Activation)(nil)).
-		Where("license_id IN (SELECT id FROM licenses WHERE product_id = ?)", productID).Count(ctx)
-	seats, _ := s.DB.NewSelect().Model((*model.Seat)(nil)).
-		Where("license_id IN (SELECT id FROM licenses WHERE product_id = ?) AND removed_at IS NULL", productID).Count(ctx)
+	count := func(what string, q *bun.SelectQuery) (int, error) {
+		n, err := q.Count(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("snapshot %s for product %s: %w", what, productID, err)
+		}
+		return n, nil
+	}
+	total, err := count("licenses", s.DB.NewSelect().Model((*model.License)(nil)).
+		Where("product_id = ?", productID))
+	if err != nil {
+		return err
+	}
+	active, err := count("active licenses", s.DB.NewSelect().Model((*model.License)(nil)).
+		Where("product_id = ? AND status = 'active'", productID))
+	if err != nil {
+		return err
+	}
+	newLic, err := count("new licenses", s.DB.NewSelect().Model((*model.License)(nil)).
+		Where("product_id = ? AND created_at >= ? AND created_at < ?", productID, dateOnly, nextDay))
+	if err != nil {
+		return err
+	}
+	churned, err := count("churned licenses", s.DB.NewSelect().Model((*model.License)(nil)).
+		Where("product_id = ? AND status IN ('canceled','expired') AND updated_at >= ? AND updated_at < ?", productID, dateOnly, nextDay))
+	if err != nil {
+		return err
+	}
+	activations, err := count("activations", s.DB.NewSelect().Model((*model.Activation)(nil)).
+		Where("license_id IN (SELECT id FROM licenses WHERE product_id = ?)", productID))
+	if err != nil {
+		return err
+	}
+	seats, err := count("seats", s.DB.NewSelect().Model((*model.Seat)(nil)).
+		Where("license_id IN (SELECT id FROM licenses WHERE product_id = ?) AND removed_at IS NULL", productID))
+	if err != nil {
+		return err
+	}
 
 	var usageResult struct {
 		Total int64 `bun:"total"`
 	}
-	_ = s.DB.NewSelect().Model((*model.UsageEvent)(nil)).
+	if err := s.DB.NewSelect().Model((*model.UsageEvent)(nil)).
 		ColumnExpr("COALESCE(SUM(quantity), 0) AS total").
 		Where("license_id IN (SELECT id FROM licenses WHERE product_id = ?) AND recorded_at >= ? AND recorded_at < ?", productID, dateOnly, nextDay).
-		Scan(ctx, &usageResult)
+		Scan(ctx, &usageResult); err != nil {
+		return fmt.Errorf("snapshot usage for product %s: %w", productID, err)
+	}
 
 	snap := &model.AnalyticsSnapshot{
 		Date:             dateOnly,
@@ -466,6 +507,33 @@ func (s *Store) TakeSnapshot(ctx context.Context, productID string, date time.Ti
 		TotalUsage:       usageResult.Total,
 	}
 	return s.CreateAnalyticsSnapshot(ctx, snap)
+}
+
+// TakeMissingSnapshots takes the snapshot of date for every product that
+// has none for it yet, and leaves the ones taken alone. Run at start and
+// every hour, it gives each day its snapshot however often the server
+// restarts: a wait of 24 hours from start, restarted by every restart,
+// never came round on a server restarted more than once a day.
+func (s *Store) TakeMissingSnapshots(ctx context.Context, date time.Time) error {
+	products, _, err := s.ListProducts(ctx, "", nil, All)
+	if err != nil {
+		return err
+	}
+	day := date.Truncate(24 * time.Hour)
+	for _, p := range products {
+		taken, err := s.DB.NewSelect().Model((*model.AnalyticsSnapshot)(nil)).
+			Where("product_id = ? AND date = ?", p.ID, day).Exists(ctx)
+		if err != nil {
+			return err
+		}
+		if taken {
+			continue
+		}
+		if err := s.TakeSnapshot(ctx, p.ID, date); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) TakeAllSnapshots(ctx context.Context, date time.Time) error {
@@ -520,9 +588,23 @@ func (s *Store) GetGrowthMetrics(ctx context.Context, productID string) (*Growth
 		gm.NetGrowthRate = float64(newCount-churnedCount) / float64(total) * 100
 	}
 
+	// A trial converted when an upgrade from a trial plan was paid for
+	// and applied, whatever the licence's state now (one refunded and
+	// undone did not), or when the trial plan is itself sold through
+	// Stripe and its first charge made it active. Trials are the licences on a trial plan now, plus
+	// those that left one: converted, or moved off it (to the plan a
+	// trial falls back to, or by an operator), as their plan_changed
+	// audit lines record. A trial plan deleted takes its history out
+	// of both.
+	const trialPlans = `SELECT id FROM plans WHERE license_type = 'trial'`
+	const converted = `SELECT u.license_id FROM license_upgrades AS u
+		WHERE u.state = 'applied' AND u.from_plan_id IN (` + trialPlans + `)`
+	const leftTrial = `SELECT a.entity_id FROM audit_logs AS a
+		WHERE a.entity = 'license' AND a.action = 'plan_changed'
+		AND a.changes->>'old_plan_id' IN (` + trialPlans + `)`
+
 	ttq := s.DB.NewSelect().TableExpr("licenses AS l").
-		Join("JOIN plans AS p ON p.id = l.plan_id").
-		Where("p.license_type = 'trial'")
+		Where("(l.plan_id IN (" + trialPlans + ") OR l.id IN (" + converted + ") OR l.id IN (" + leftTrial + "))")
 	if productID != "" {
 		ttq = ttq.Where("l.product_id = ?", productID)
 	}
@@ -533,9 +615,7 @@ func (s *Store) GetGrowthMetrics(ctx context.Context, productID string) (*Growth
 	gm.TotalTrials = totalTrials
 
 	ctq := s.DB.NewSelect().TableExpr("licenses AS l").
-		Join("JOIN plans AS p ON p.id = l.plan_id").
-		Where("p.license_type = 'trial'").
-		Where("l.status = 'active'")
+		Where("(l.id IN (" + converted + ") OR (l.plan_id IN (" + trialPlans + ") AND l.status = 'active'))")
 	if productID != "" {
 		ctq = ctq.Where("l.product_id = ?", productID)
 	}
@@ -610,6 +690,9 @@ func (s *Store) GetRecentActivity(ctx context.Context, productID string, limit i
 		ColumnExpr("id, entity, entity_id, action, actor_type, created_at").
 		OrderExpr("created_at DESC").
 		Limit(limit)
+	if productID != "" {
+		q = auditOfProduct(q, productID)
+	}
 	err := q.Scan(ctx, &out)
 	return out, err
 }
@@ -624,17 +707,25 @@ func (s *Store) GetTopUsers(ctx context.Context, productID string, limit int) ([
 	q := s.DB.NewSelect().
 		TableExpr("licenses AS l").
 		ColumnExpr("min(l.email) AS email").
-		ColumnExpr("COALESCE(l.user_id, '') AS user_id").
+		// The account, when one of the customer's licences is linked to
+		// it: one row per customer, by email, as GetUserDetail takes them.
+		ColumnExpr("COALESCE(max(l.user_id), '') AS user_id").
 		ColumnExpr("COUNT(DISTINCT l.id)::int AS license_count").
 		ColumnExpr("COUNT(DISTINCT l.id) FILTER (WHERE l.status = 'active')::int AS active_count").
 		ColumnExpr("COALESCE(SUM(uc.total_usage), 0) AS total_usage").
-		ColumnExpr("COUNT(DISTINCT a.id)::int AS activation_count").
+		ColumnExpr("COALESCE(SUM(ac.activations), 0)::int AS activation_count").
+		// Usage and devices are each counted per licence before the
+		// join: joined row by row, a licence's usage was added once for
+		// every device it runs on.
 		Join("LEFT JOIN (SELECT license_id, SUM(quantity) AS total_usage FROM usage_events GROUP BY license_id) uc ON uc.license_id = l.id").
-		Join("LEFT JOIN activations a ON a.license_id = l.id").
+		Join("LEFT JOIN (SELECT license_id, COUNT(*) AS activations FROM activations GROUP BY license_id) ac ON ac.license_id = l.id").
 		// Exclude admin users from customer rankings
-		Where("lower(l.email) NOT IN (SELECT email FROM users WHERE role IN ('owner', 'admin'))").
-		GroupExpr("lower(l.email), l.user_id").
-		OrderExpr("license_count DESC, total_usage DESC").
+		// Compared lower-cased on both sides (an address stored in mixed
+		// case is the same person); NOT EXISTS, as NOT IN over a set
+		// holding a NULL excludes every row.
+		Where("NOT EXISTS (SELECT 1 FROM users u WHERE u.role IN ('owner', 'admin') AND lower(u.email) = lower(l.email))").
+		GroupExpr("lower(l.email)").
+		OrderExpr("license_count DESC, total_usage DESC, lower(l.email) ASC").
 		Limit(limit)
 	if productID != "" {
 		q = q.Where("l.product_id = ?", productID)
@@ -648,8 +739,21 @@ func (s *Store) GetRetentionData(ctx context.Context, productID string, months i
 		months = 6
 	}
 	var out []RetentionData
-	q := s.DB.NewSelect().
+	// One row per day: the products added up, as the snapshot chart
+	// does. Taken over the per-product rows, the month's largest total
+	// and largest active count could come from two different products.
+	daily := s.DB.NewSelect().
 		TableExpr("analytics_snapshots").
+		ColumnExpr("date").
+		ColumnExpr("SUM(total_licenses) AS total_licenses").
+		ColumnExpr("SUM(active_licenses) AS active_licenses").
+		Where(fmt.Sprintf("date >= now() - interval '%d months'", months)).
+		GroupExpr("date")
+	if productID != "" {
+		daily = daily.Where("product_id = ?", productID)
+	}
+	q := s.DB.NewSelect().
+		TableExpr("(?) AS daily", daily).
 		// to_char, not ::text: Postgres renders a timestamptz as
 		// "2026-09-01 00:00:00+00", which is neither RFC 3339 nor the
 		// shape every other date in this API has. The bucket is a
@@ -665,19 +769,19 @@ func (s *Store) GetRetentionData(ctx context.Context, productID string, months i
 			THEN ROUND((1 - MAX(active_licenses)::numeric / MAX(total_licenses)) * 100, 1)
 			ELSE 0
 		END AS churn_pct`).
-		Where(fmt.Sprintf("date >= now() - interval '%d months'", months)).
 		GroupExpr("date_trunc('month', date)").
 		OrderExpr("period ASC")
-	if productID != "" {
-		q = q.Where("product_id = ?", productID)
-	}
 	err := q.Scan(ctx, &out)
 	return out, err
 }
 
 type UserDetail struct {
-	User          *model.User           `json:"user"`
-	Licenses      []*model.License      `json:"licenses"`
+	User     *model.User      `json:"user"`
+	Licenses []*model.License `json:"licenses"`
+	// Memberships are the seats the customer holds on other people's
+	// licences, each with its licence: where they are a member, not the
+	// owner.
+	Memberships   []*model.Seat         `json:"memberships"`
 	Subscriptions []*model.Subscription `json:"subscriptions"`
 	TotalUsage    int64                 `json:"total_usage"`
 	ActiveSeats   int                   `json:"active_seats"`
@@ -705,10 +809,19 @@ func (s *Store) GetUserDetail(ctx context.Context, userID string) (*UserDetail, 
 	}
 	detail.Licenses = licenses
 
-	subs, err := s.ListSubscriptionsByUser(ctx, userID)
-	if err == nil {
-		detail.Subscriptions = subs
+	// Joined seats only: an invitation not yet accepted gives no access.
+	// An empty list, not null, when there are none.
+	memberships := []*model.Seat{}
+	if err := s.DB.NewSelect().Model(&memberships).
+		Relation("License").Relation("License.Product").Relation("License.Plan").
+		Where("seat.accepted_at IS NOT NULL AND seat.removed_at IS NULL").
+		Where("(seat.user_id = ? OR lower(seat.email) = ?)", userID, normalizeEmail(user.Email)).
+		Where("NOT (coalesce(license.user_id, '') = ? OR lower(license.email) = ?)", userID, normalizeEmail(user.Email)).
+		OrderExpr("seat.accepted_at DESC").
+		Scan(ctx); err != nil {
+		return nil, err
 	}
+	detail.Memberships = memberships
 
 	licenseIDs := make([]string, len(licenses))
 	for i, l := range licenses {
@@ -716,6 +829,18 @@ func (s *Store) GetUserDetail(ctx context.Context, userID string) (*UserDetail, 
 	}
 
 	if len(licenseIDs) > 0 {
+		// A subscription is found through its licence: nothing fills
+		// subscriptions.user_id, and the licences above are this
+		// customer's, by owner or by email.
+		var subs []*model.Subscription
+		if err := s.DB.NewSelect().Model(&subs).
+			Relation("License").Relation("Plan").Relation("Plan.Product").
+			Where("subscription.license_id IN (?)", bun.List(licenseIDs)).
+			OrderExpr("subscription.created_at DESC").Scan(ctx); err != nil {
+			return nil, err
+		}
+		detail.Subscriptions = subs
+
 		var usageResult struct {
 			Total int64 `bun:"total"`
 		}
@@ -731,11 +856,10 @@ func (s *Store) GetUserDetail(ctx context.Context, userID string) (*UserDetail, 
 		detail.Activations = activations
 	}
 
-	sq := s.DB.NewSelect().TableExpr("seats").
-		Where("(user_id = ? OR lower(email) = ?)", userID, normalizeEmail(user.Email)).
-		Where("removed_at IS NULL")
-	activeSeats, _ := sq.Count(ctx)
-	detail.ActiveSeats = activeSeats
+	// The seats they hold are those memberships. Counting every seat at
+	// their address took in invitations not yet accepted, and a seat on
+	// a licence that is theirs.
+	detail.ActiveSeats = len(memberships)
 
 	var auditLogs []*model.AuditLog
 	_ = s.DB.NewSelect().Model(&auditLogs).

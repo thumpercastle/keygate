@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -58,6 +57,10 @@ const upgradeIneligibleProvider = "stripe_upgrade_ineligible"
 // checkout and its payment so that the upgrade no longer applies.
 var errUpgradeIneligible = errors.New("upgrade no longer applies")
 
+// errTeamTooLarge means more people are on the licence than the plan
+// holds.
+var errTeamTooLarge = errors.New("more people than the plan sells seats for")
+
 // errUpgradeClosed means the upgrade will never apply and nothing is
 // left to do for its session: refunded before it was applied, paid for
 // a subscription that had already ended, or applied by another caller.
@@ -74,10 +77,8 @@ var errUpgradeInProgress = errors.New("an upgrade payment for this license is st
 // back. A licence an admin issued on a priced plan (paid by invoice,
 // through a reseller) is not free and is left alone: "upgrading" a
 // lifetime licence to a monthly plan would end it with the subscription.
-// Nor is a licence on a free per-seat plan: that is a team licence the
-// operator granted, with its own seat count, not a free tier.
 func upgradeable(lic *model.License, current *model.Plan) bool {
-	if current == nil || current.ID != lic.PlanID || !current.IsFree() || current.PerSeat {
+	if current == nil || current.ID != lic.PlanID || !current.IsFree() {
 		return false
 	}
 	if lic.StripeSubscriptionID != "" || lic.PaymentProvider == "stripe" {
@@ -93,16 +94,12 @@ func upgradeable(lic *model.License, current *model.Plan) bool {
 // upgradeTarget reports whether lic may be upgraded to plan: a priced,
 // active plan of the same product. Plans selling an update period and
 // trial plans are left out — the period needs the gating checks a new
-// sale gets, and nobody pays to start a trial. A licence with more than
-// one seat only moves to a per-seat plan that can hold them all.
+// sale gets, and nobody pays to start a trial. Nor is a plan that would
+// leave the licence fewer devices (see devicesFit).
 func upgradeTarget(lic *model.License, plan *model.Plan) bool {
-	seatsFit := lic.Quantity <= 1
-	if plan.PerSeat {
-		seatsFit = plan.MaxQuantity < 1 || lic.Quantity <= plan.MaxQuantity
-	}
 	return plan.Active && plan.ProductID == lic.ProductID && plan.ID != lic.PlanID &&
 		plan.StripePriceID != "" && plan.LicenseType != "trial" &&
-		plan.InitialUpdatesUntil(time.Now()) == nil && seatsFit && devicesFit(lic, plan)
+		plan.InitialUpdatesUntil(time.Now()) == nil && devicesFit(lic, plan)
 }
 
 // devicesFit reports whether plan, at the seats the upgrade would start
@@ -112,12 +109,9 @@ func devicesFit(lic *model.License, plan *model.Plan) bool {
 	if lic.Plan == nil {
 		return true
 	}
-	now := lic.EffectiveLimits().Activations
-	next := (&model.License{Plan: plan, Quantity: plan.ClampQuantity(lic.Quantity)}).EffectiveLimits().Activations
-	if now.Unlimited || next.Unlimited {
-		return next.Unlimited
-	}
-	return next.Value >= now.Value
+	_, now := lic.Limits()
+	_, next := plan.Limits(plan.ClampQuantity(lic.Quantity))
+	return next >= now
 }
 
 // UpgradableLicenses reports which of the licences email owns can be
@@ -158,14 +152,6 @@ func (h *StripeHandler) UpgradableLicenses(ctx context.Context, email string, ls
 		}
 	}
 	return out, nil
-}
-
-// upgradeLockKey names the advisory lock StartUpgrade holds per licence,
-// so two clicks cannot both open a checkout.
-func upgradeLockKey(licenseID string) int64 {
-	hash := fnv.New64a()
-	hash.Write([]byte("upgrade:" + licenseID))
-	return int64(hash.Sum64())
 }
 
 // StartUpgrade starts a checkout that moves one of the caller's
@@ -232,7 +218,13 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 	}
 
 	var url string
-	err = h.Store.WithXactLock(c, upgradeLockKey(lic.ID), func(ctx context.Context, tx bun.Tx) error {
+	people := 0
+	// The most people the plan holds; 0 is no limit.
+	seatLimit, _ := plan.Limits(plan.MaxQuantity)
+	err = h.Store.WithXactLock(c, store.UpgradeLockKey(lic.ID), func(ctx context.Context, tx bun.Tx) error {
+		// Stripe is asked under the lock, which invites wait on: bounded.
+		sctx, cancel := stripeContext(c)
+		defer cancel()
 		// The pending rows first: a fulfilment of one of them holds its
 		// row, so this waits for it to commit. Only then is the licence
 		// read again, so an upgrade applied meanwhile is seen and the
@@ -252,8 +244,26 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 		if !upgradeable(now, cur) {
 			return errUpgradeIneligible
 		}
+		// A plan sold per seat starts with a seat for everyone on the
+		// licence, and never fewer; a team larger than the plan sells
+		// cannot move to it. Counted under the lock, which an invite
+		// waits on (see store.UpgradeLockKey): nobody joins between the
+		// count and the checkout.
+		seats := 0
+		if seatLimit > 0 {
+			members, err := store.CountActiveSeatsIn(ctx, tx, lic.ID)
+			if err != nil {
+				return err
+			}
+			if people = members + 1; people > seatLimit {
+				return errTeamTooLarge
+			}
+			if plan.PerSeat {
+				seats = max(people, plan.MinQuantity)
+			}
+		}
 		for _, p := range pending {
-			if err := expireCheckout(p.StripeCheckoutSessionID); err != nil {
+			if err := expireCheckout(sctx, p.StripeCheckoutSessionID); err != nil {
 				return err
 			}
 			if err := store.EndLicenseUpgradeIn(ctx, tx, p, model.UpgradeExpired, "replaced"); err != nil {
@@ -263,19 +273,30 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 
 		upgradeID := store.NewLicenseUpgradeID()
 		tags := map[string]string{metaKind: kindUpgrade, metaUpgradeID: upgradeID, metaLicenseID: lic.ID}
-		// A per-seat plan sells seats: start from the seats the licence
-		// has (within the plan's bounds) and let the customer adjust.
-		lineItem := &stripe.CheckoutSessionLineItemParams{Price: stripe.String(plan.StripePriceID), Quantity: stripe.Int64(1)}
-		if plan.PerSeat {
-			lineItem.Quantity = stripe.Int64(int64(plan.ClampQuantity(now.Quantity)))
-			lineItem.AdjustableQuantity = adjustableQuantity(plan)
+		item, err := checkoutLineItem(plan, plan.StripePriceID, mode == stripe.CheckoutSessionModeSubscription, priceMetered(sp), seats)
+		if err != nil {
+			return err
+		}
+		// Fewer seats than people would leave the team over its limit
+		// from the first day; the checkout does not go below them.
+		if item.AdjustableQuantity != nil && int64(seats) > *item.AdjustableQuantity.Minimum {
+			item.AdjustableQuantity.Minimum = stripe.Int64(int64(seats))
+			if seats >= plan.MaxQuantity {
+				item.AdjustableQuantity = nil
+			}
 		}
 		params := &stripe.CheckoutSessionParams{
 			Mode:                stripe.String(string(mode)),
-			LineItems:           []*stripe.CheckoutSessionLineItemParams{lineItem},
+			LineItems:           []*stripe.CheckoutSessionLineItemParams{item},
 			SuccessURL:          stripe.String(h.BaseURL + "/checkout/success?session_id={CHECKOUT_SESSION_ID}"),
 			CancelURL:           stripe.String(h.BaseURL + "/portal"),
 			AllowPromotionCodes: stripe.Bool(true),
+		}
+		if plan.PerSeat || plan.MaxSeats > 0 {
+			// Invites are held to what it was opened for while it is
+			// open (see store.ErrUpgradeCheckoutOpen): an abandoned one
+			// lapses soon, and none is paid after the hold has ended.
+			params.ExpiresAt = stripe.Int64(time.Now().Add(store.UpgradeCheckoutTTL).Unix())
 		}
 		if now.StripeCustomerID != "" {
 			params.Customer = stripe.String(now.StripeCustomerID)
@@ -297,6 +318,7 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 		} else {
 			params.SubscriptionData = &stripe.CheckoutSessionSubscriptionDataParams{Metadata: tags}
 		}
+		params.Context = sctx
 		sess, err := session.New(params)
 		if err != nil {
 			return fmt.Errorf("create checkout session: %w", err)
@@ -307,7 +329,9 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 			// Not recorded: close the checkout rather than leave one open
 			// that nothing would replace. Fulfilment copes with a session
 			// that has no row, should it be paid regardless.
-			_ = expireCheckout(sess.ID)
+			closeCtx, closeCancel := stripeContext(c)
+			_ = expireCheckout(closeCtx, sess.ID)
+			closeCancel()
 			return fmt.Errorf("record upgrade: %w", err)
 		}
 		url = sess.URL
@@ -315,6 +339,12 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 	})
 	if errors.Is(err, errUpgradeIneligible) {
 		response.Err(c, http.StatusBadRequest, "UPGRADE_NOT_AVAILABLE", "this license cannot be upgraded to that plan")
+		return
+	}
+	if errors.Is(err, errTeamTooLarge) {
+		response.Conflict(c, "SEATS_IN_USE",
+			fmt.Sprintf("%d people are on this license; %s is sold for up to %d", people, plan.Name, seatLimit),
+			gin.H{"in_use": people, "seat_limit": seatLimit})
 		return
 	}
 	if errors.Is(err, errUpgradeInProgress) {
@@ -333,14 +363,14 @@ func (h *StripeHandler) StartUpgrade(c *gin.Context) {
 // expireCheckout closes a checkout session so it can no longer be paid.
 // One that is already expired is fine; one that has been completed
 // answers errUpgradeInProgress, since its payment is on its way.
-func expireCheckout(sessionID string) error {
+func expireCheckout(ctx context.Context, sessionID string) error {
 	if stripe.Key == "" {
 		return nil
 	}
-	if _, err := session.Expire(sessionID, nil); err == nil {
+	if _, err := session.Expire(sessionID, &stripe.CheckoutSessionExpireParams{Params: stripe.Params{Context: ctx}}); err == nil {
 		return nil
 	}
-	sess, err := session.Get(sessionID, nil)
+	sess, err := session.Get(sessionID, &stripe.CheckoutSessionParams{Params: stripe.Params{Context: ctx}})
 	if stripeNotFound(err) {
 		return nil
 	}
@@ -443,6 +473,7 @@ func (h *StripeHandler) fulfillUpgrade(ctx context.Context, customerID, subscrip
 	}
 
 	var oldPlanID string
+	var oldQuantity int
 	var lic *model.License
 	var newPlan *model.Plan
 	var upgrade *model.LicenseUpgrade
@@ -523,7 +554,7 @@ func (h *StripeHandler) fulfillUpgrade(ctx context.Context, customerID, subscrip
 			return err
 		}
 
-		oldPlanID = locked.PlanID
+		oldPlanID, oldQuantity = locked.PlanID, locked.Quantity
 		l := *locked
 		l.PlanID = plan.ID
 		l.Status = model.StatusActive
@@ -544,20 +575,12 @@ func (h *StripeHandler) fulfillUpgrade(ctx context.Context, customerID, subscrip
 		l.StripeSubscriptionID = subscriptionID
 		l.StripePaymentIntentID = paymentIntentID
 		l.StripeCheckoutSessionID = sessionID
+		// The seats are what the subscription bills (read below); a
+		// one-time purchase is one.
+		l.Quantity = 1
 		cols := []string{"plan_id", "status", "valid_until", "canceled_at", "past_due_at",
 			"updates_until", "updates_terms_set", "payment_provider", "stripe_customer_id",
 			"stripe_subscription_id", "stripe_payment_intent_id", "stripe_checkout_session_id", "quantity"}
-		// Seats are what Stripe bills: a per-seat plan takes the paid
-		// quantity, any other plan holds one.
-		l.Quantity = 1
-		if plan.PerSeat {
-			l.Quantity = plan.ClampQuantity(locked.Quantity)
-			if cur != nil {
-				if item := subscriptionEventItemForPlan(cur, plan); item != nil && item.Quantity >= 1 {
-					l.Quantity = int(item.Quantity)
-				}
-			}
-		}
 		// The subscription as just read from Stripe gives the licence its
 		// period and status in the same write, rather than in a sync
 		// after the commit that nothing retries if it fails.
@@ -574,9 +597,18 @@ func (h *StripeHandler) fulfillUpgrade(ctx context.Context, customerID, subscrip
 				pastDue := time.Now()
 				l.PastDueAt = &pastDue
 			}
+			if len(cur.Items.Data) > 0 {
+				l.Quantity = clampQuantity(cur.Items.Data[0].Quantity)
+			}
 			l.StripeSyncedAt = &asOf
 			cols = append(cols, "stripe_synced_at")
 		}
+		// The seats bought were counted from the people on the licence
+		// when the checkout opened, and the team stays within them while
+		// it is open (see store.ErrUpgradeCheckoutOpen). Should there be
+		// more people all the same (an operator added one), the upgrade
+		// still applies, as paid: a licence over its seats keeps everyone,
+		// takes nobody new, and the owner adds seats or frees them.
 		update := store.UpdateLicenseIn
 		if locked.UpdatesUntil != nil {
 			// The old period's renewals belong to a period this licence
@@ -675,6 +707,7 @@ func (h *StripeHandler) fulfillUpgrade(ctx context.Context, customerID, subscrip
 			"license_id": lic.ID, "old_plan_id": oldPlanID, "new_plan_id": newPlan.ID,
 		})
 	}
+	h.announceUpgradeQuantity(ctx, lic, oldPlanID, oldQuantity, "upgrade")
 	h.mailPlanChanged(ctx, lic, oldPlanID, newPlan.Name)
 	slog.Info("stripe upgrade: applied", "license_id", lic.ID, "old_plan", oldPlanID, "new_plan", newPlan.ID, "source", source)
 	return true, nil
@@ -756,6 +789,7 @@ func (h *StripeHandler) revertUpgrade(ctx context.Context, upgradeID, reason, so
 			"license_id": lic.ID, "old_plan_id": res.PrevPlanID, "new_plan_id": plan.ID, "reason": reason,
 		})
 	}
+	h.announceUpgradeQuantity(ctx, lic, res.PrevPlanID, res.PrevQuantity, "upgrade_reverted")
 	h.mailPlanChanged(ctx, lic, res.PrevPlanID, plan.Name)
 	slog.Info("stripe upgrade: reverted", "license_id", lic.ID, "upgrade_id", upgradeID, "reason", reason)
 	return res, nil
@@ -850,9 +884,13 @@ func (h *StripeHandler) EndPastDueUpgrade(ctx context.Context, lic *model.Licens
 }
 
 // EndGraceExpiredUpgrade is the grace sweep's hook, for a licence whose
-// valid_until is before cutoff (see endLapsedUpgrade).
-func (h *StripeHandler) EndGraceExpiredUpgrade(ctx context.Context, lic *model.License, cutoff time.Time) (bool, error) {
+// grace has run out (see endLapsedUpgrade). The sweep's cutoff is from
+// the plan as it read it; the licence read again is judged by its plan
+// as it is now, as the sweep's own write is (Store.ExpireLicenseAfterGrace),
+// so grace raised meanwhile keeps it.
+func (h *StripeHandler) EndGraceExpiredUpgrade(ctx context.Context, lic *model.License, _ time.Time) (bool, error) {
 	return h.endLapsedUpgrade(ctx, lic, upgradeEndGrace, func(l *model.License) bool {
+		cutoff := time.Now().Add(-time.Duration(l.GraceDays()) * 24 * time.Hour)
 		return (l.Status == model.StatusActive || l.Status == model.StatusPastDue) &&
 			l.ValidUntil != nil && l.ValidUntil.Before(cutoff)
 	})
@@ -909,8 +947,10 @@ type chargeInvoice struct {
 // upgrade. An applied upgrade is reverted, one not yet applied is closed
 // so it never applies; for a subscription the subscription is cancelled
 // first. Reports whether the charge belonged to an upgrade at all, and
-// the charge's invoice if it had to look it up.
-func (h *StripeHandler) refundUpgrade(ctx context.Context, chargeID, paymentIntentID, invoiceID string, chargeMeta map[string]string) (bool, chargeInvoice, error) {
+// the charge's invoice if it had to look it up. refundedAt is
+// takeBackCharge's: 0 for a lost dispute, which ends the upgrade
+// whatever period it was over.
+func (h *StripeHandler) refundUpgrade(ctx context.Context, chargeID, paymentIntentID, invoiceID string, chargeMeta map[string]string, refundedAt int64) (bool, chargeInvoice, error) {
 	var u *model.LicenseUpgrade
 	var looked chargeInvoice
 	subscriptionID := ""
@@ -956,6 +996,14 @@ func (h *StripeHandler) refundUpgrade(ctx context.Context, chargeID, paymentInte
 			return false, looked, err
 		}
 		looked = chargeInvoice{looked: true, invoice: inv}
+		// A change made since the upgrade (more seats, say) is billed on
+		// its own invoice. Refunding that pays the change back; the
+		// upgrade, and the subscription, stand. The purchase path says so.
+		// A lost dispute over it (refundedAt 0) ends the billing, and so
+		// the upgrade, as any other.
+		if refundedAt != 0 && changeOnly(inv) {
+			return false, looked, nil
+		}
 		if inv != nil && inv.Parent != nil && inv.Parent.SubscriptionDetails != nil {
 			details := inv.Parent.SubscriptionDetails
 			if details.Subscription != nil {
@@ -974,6 +1022,11 @@ func (h *StripeHandler) refundUpgrade(ctx context.Context, chargeID, paymentInte
 		}
 	}
 	if u == nil {
+		return false, looked, nil
+	}
+	// Found through an invoice for a period already over: that period,
+	// refunded, leaves the upgrade too. The purchase path says so.
+	if looked.looked && pastInvoice(looked.invoice, refundedAt) {
 		return false, looked, nil
 	}
 	if subscriptionID == "" {
@@ -1059,6 +1112,7 @@ func (h *StripeHandler) invoiceForCharge(invoiceID, paymentIntentID string) (*st
 			PaymentIntent: stripe.String(paymentIntentID),
 		},
 	}
+	params.Status = stripe.String("paid") // one payment may be tried against several invoices
 	params.AddExpand("data.invoice")
 	params.Filters.AddFilter("limit", "", "1")
 	iter := invoicepayment.List(params)
@@ -1087,5 +1141,17 @@ func (h *StripeHandler) closeFailedUpgrade(ctx context.Context, sessionID string
 			return nil
 		}
 		return store.EndLicenseUpgradeIn(ctx, tx, u, model.UpgradeVoid, "payment_failed")
+	})
+}
+
+// announceUpgradeQuantity sends license.quantity_changed when an upgrade,
+// or undoing one, moved the seats a licence is paid for.
+func (h *StripeHandler) announceUpgradeQuantity(ctx context.Context, lic *model.License, beforePlanID string, before int, reason string) {
+	if before == lic.Quantity || h.WebhookSvc == nil || !h.seatsMatter(ctx, beforePlanID, lic.PlanID) {
+		return
+	}
+	h.WebhookSvc.Dispatch(ctx, lic.ProductID, model.EventLicenseQuantityChanged, map[string]any{
+		"license_id": lic.ID, "email": lic.Email, "plan_id": lic.PlanID,
+		"old_quantity": before, "new_quantity": lic.Quantity, "reason": reason,
 	})
 }

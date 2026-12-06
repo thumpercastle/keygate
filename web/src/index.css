@@ -42,6 +42,21 @@
   color: var(--color-accent-foreground);
 }
 
+/*
+  Tailwind v4 dropped v3's default border color (gray-200), so bare border
+  utilities fall back to currentColor. Restore the design token as the default,
+  as the Tailwind v4 upgrade guide suggests.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-border, currentColor);
+  }
+}
+
 body {
   background: var(--color-background);
   color: var(--color-foreground);

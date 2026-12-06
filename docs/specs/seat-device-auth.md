@@ -143,7 +143,7 @@ When a link is approved, the following runs under the licence row lock:
   - a key can't renew, re-activate or sign out a seat-bound device;
   - `require_seat_signin` closes key activation entirely.
 - **Portal:**
-  - Only the owner and accepted seat admins receive the licence key.
+  - The owner holds the licence key; each member is given a member key of their own (upstream member keys). With `require_seat_signin`, no key activates a device.
   - Members see only their own devices and can sign out only those.
   - A pending seat shows nothing until it is accepted.
   - Each device row shows who the device is signed in as.

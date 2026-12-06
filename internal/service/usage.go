@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 
@@ -10,6 +12,50 @@ import (
 	"github.com/tabloy/keygate/internal/store"
 	"github.com/tabloy/keygate/pkg/apperr"
 )
+
+// quotaRemaining is what is left of a quota: -1 when it is unlimited (limit
+// 0), and never below 0 otherwise, so usage past a limit that was lowered
+// afterwards cannot read as unlimited.
+func quotaRemaining(limit, used int64) int64 {
+	if limit == 0 {
+		return -1
+	}
+	return max(limit-used, 0)
+}
+
+// quotaLimit reads a quota entitlement's limit. A value that is not a
+// whole number, or is negative, is an error, not a limit: 0 or less
+// means unlimited where the limit is enforced. The admin API has refused
+// such values since v0.1.6, but one stored before that (the field was
+// free text) or written straight to the database may still be there,
+// and it must not grant unlimited usage.
+func quotaLimit(e *model.Entitlement) (int64, error) {
+	n, err := strconv.ParseInt(e.Value, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("quota %q has value %q, which is not a whole number of 0 or more", e.Feature, e.Value)
+	}
+	return n, nil
+}
+
+// usageCounterReader is the one store read periodUsage needs.
+type usageCounterReader interface {
+	GetUsageCounter(ctx context.Context, licenseID, feature, period, periodKey string) (*model.UsageCounter, error)
+}
+
+// periodUsage is how much of a quota a license has used in a period.
+// No counter row yet means nothing used. Any other read failure is
+// returned: reading it as zero would report the whole quota as still
+// available to a customer who may already have used it up.
+func periodUsage(ctx context.Context, r usageCounterReader, licenseID, feature, period, periodKey string) (int64, error) {
+	counter, err := r.GetUsageCounter(ctx, licenseID, feature, period, periodKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read usage counter for %q: %w", feature, err)
+	}
+	return counter.Used, nil
+}
 
 type UsageService struct {
 	store            *store.Store
@@ -48,8 +94,8 @@ func (s *UsageService) RecordUsage(ctx context.Context, in RecordUsageInput) (*R
 
 	// Public SDK endpoint: collapse every "license unavailable"
 	// condition into 404 LICENSE_NOT_FOUND. A leaked "exists but
-	// suspended" would let attackers probe key validity without
-	// burning the activation rate limit.
+	// suspended" would let attackers probe key validity on an endpoint
+	// that, being polled, does not count failed keys.
 	lic, err := loadLicenseForSDK(ctx, s.store, in.LicenseKey, in.ProductID, "", true)
 	if err != nil {
 		return nil, err
@@ -63,7 +109,10 @@ func (s *UsageService) RecordUsage(ctx context.Context, in RecordUsageInput) (*R
 		return nil, apperr.New(400, "NO_QUOTA", "no quota entitlement found for feature: "+in.Feature)
 	}
 
-	limit, _ := strconv.ParseInt(quota.Value, 10, 64)
+	limit, err := quotaLimit(quota)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
 	period := quota.QuotaPeriod
 	if period == "" {
 		period = "monthly"
@@ -113,17 +162,18 @@ func (s *UsageService) RecordUsage(ctx context.Context, in RecordUsageInput) (*R
 	// Best-effort: a failure here doesn't roll back the in-Keygate
 	// accounting (we'd rather over-grant than under-bill on a
 	// transient blip; the next RecordUsage isn't affected).
+	//
+	// The row keeps the meter and customer it is recorded against, so
+	// an edit to the entitlement or the license before it syncs bills
+	// later usage differently, not this.
 	if quota.StripeMeterEventName != "" {
-		if err := s.store.InsertMeteredEvent(ctx, lic.ID, in.Feature, periodKey, in.Quantity); err != nil {
+		if err := s.store.InsertMeteredEvent(ctx, lic.ID, in.Feature, periodKey, quota.StripeMeterEventName, lic.StripeCustomerID, in.Quantity); err != nil {
 			s.logger.Error("metered enqueue failed", "license_id", lic.ID, "feature", in.Feature, "error", err)
 		}
 	}
 
 	newUsed := updated.Used
-	remaining := limit - newUsed
-	if limit == 0 {
-		remaining = -1
-	}
+	remaining := quotaRemaining(limit, newUsed)
 
 	if limit > 0 && s.warningThreshold > 0 {
 		ratio := float64(newUsed) / float64(limit)
@@ -164,7 +214,7 @@ func (s *UsageService) RecordUsage(ctx context.Context, in RecordUsageInput) (*R
 // RecordUsage and GetQuotaStatus both read it, so the status always
 // describes the limit and period that usage is counted against.
 func (s *UsageService) quotaFor(ctx context.Context, lic *model.License, feature string) (*model.Entitlement, error) {
-	ents, err := licenseFeatures(ctx, s.store, lic)
+	ents, err := LicenseFeatures(ctx, s.store, lic)
 	if err != nil {
 		return nil, err
 	}
@@ -199,23 +249,22 @@ func (s *UsageService) GetQuotaStatus(ctx context.Context, licenseKey, feature, 
 		return nil, apperr.NotFound("QUOTA", feature)
 	}
 
-	limit, _ := strconv.ParseInt(quota.Value, 10, 64)
+	limit, err := quotaLimit(quota)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
 	period := quota.QuotaPeriod
 	if period == "" {
 		period = "monthly"
 	}
 	periodKey := store.CurrentPeriodKey(period)
 
-	counter, _ := s.store.GetUsageCounter(ctx, lic.ID, feature, period, periodKey)
-	used := int64(0)
-	if counter != nil {
-		used = counter.Used
+	used, err := periodUsage(ctx, s.store, lic.ID, feature, period, periodKey)
+	if err != nil {
+		return nil, apperr.Internal(err)
 	}
 
-	remaining := limit - used
-	if limit == 0 {
-		remaining = -1
-	}
+	remaining := quotaRemaining(limit, used)
 
 	return &QuotaStatus{
 		Feature:   feature,
