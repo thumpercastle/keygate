@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -1030,6 +1031,13 @@ func updateLicenseAndSubscriptionIn(ctx context.Context, tx bun.Tx, lic *model.L
 	// took, nor revive a subscription that ended.
 	if stillLinked {
 		q = q.Where("status <> ?", model.StatusRevoked)
+		// A date-only write must not push valid_until out on a licence
+		// that already ended: cancel-at-period-end racing an immediate
+		// cancel would restore access until the period end.
+		if slices.Contains(cols, "valid_until") && !slices.Contains(cols, "status") {
+			q = q.Where("status NOT IN (?, ?, ?)",
+				model.StatusCanceled, model.StatusExpired, model.StatusRevoked)
+		}
 		switch lic.Status {
 		case model.StatusActive, model.StatusTrialing, model.StatusPastDue:
 			q = q.Where("NOT (status = ? AND COALESCE(suspended_by, ?) <> ?)",
@@ -1413,8 +1421,9 @@ func (s *Store) FindExpiredTrials(ctx context.Context) ([]*model.License, error)
 func (s *Store) FindStalePastDueLicenses(ctx context.Context, before time.Time) ([]*model.License, error) {
 	var out []*model.License
 	err := s.DB.NewSelect().Model(&out).
-		Where("status = 'past_due'").
-		Where("COALESCE(past_due_at, updated_at) < ?", before).
+		Relation("Product").
+		Where("license.status = 'past_due'").
+		Where("COALESCE(license.past_due_at, license.updated_at) < ?", before).
 		Scan(ctx)
 	return out, err
 }
@@ -1943,6 +1952,42 @@ func (s *Store) CreateOTPCode(ctx context.Context, otp *model.OTPCode) error {
 	return err
 }
 
+// OTPCodesPerWindow is how many login codes one address may be sent in
+// the ten-minute window.
+const OTPCodesPerWindow = 3
+
+// CreateOTPCodeWithinLimit stores the code unless the address already has
+// OTPCodesPerWindow codes from the last ten minutes, and reports whether
+// it was stored. The count and the insert run under one per-address lock:
+// counted first and stored in a separate statement, a burst of parallel
+// requests all read a count under the limit and each stored a code.
+func (s *Store) CreateOTPCodeWithinLimit(ctx context.Context, otp *model.OTPCode) (bool, error) {
+	if otp.ID == "" {
+		otp.ID = newID()
+	}
+	stored := false
+	err := RunInTx(ctx, s.DB, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "otp_send:"+otp.Email); err != nil {
+			return err
+		}
+		count, err := tx.NewSelect().Model((*model.OTPCode)(nil)).
+			Where("email = ? AND created_at > now() - interval '10 minutes'", otp.Email).
+			Count(ctx)
+		if err != nil {
+			return err
+		}
+		if count >= OTPCodesPerWindow {
+			return nil
+		}
+		if _, err := tx.NewInsert().Model(otp).Exec(ctx); err != nil {
+			return err
+		}
+		stored = true
+		return nil
+	})
+	return stored, err
+}
+
 func (s *Store) CountRecentOTPCodes(ctx context.Context, email string) (int, error) {
 	count, err := s.DB.NewSelect().Model((*model.OTPCode)(nil)).
 		Where("email = ? AND created_at > now() - interval '10 minutes'", email).
@@ -2227,8 +2272,7 @@ func (s *Store) ActivateWithinLimit(ctx context.Context, act *model.Activation, 
 	defer tx.Rollback()
 
 	// Lock the license row to serialize concurrent activations
-	_, err = tx.NewRaw("SELECT id FROM licenses WHERE id = ? FOR UPDATE", act.LicenseID).Exec(ctx)
-	if err != nil {
+	if err := lockUsableLicense(ctx, tx, act.LicenseID); err != nil {
 		return err
 	}
 

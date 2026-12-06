@@ -3,13 +3,38 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
+
+	"github.com/uptrace/bun"
 
 	"github.com/tabloy/keygate/internal/model"
 )
 
 // ErrFloatingLimitReached is returned when all floating sessions are in use.
 var ErrFloatingLimitReached = errors.New("floating session limit reached")
+
+// ErrLicenseStopped is returned when a licence read usable before the
+// licence lock was taken had stopped by the time the lock was held.
+var ErrLicenseStopped = errors.New("license is no longer usable")
+
+// stoppedStatuses take no new device or session.
+var stoppedStatuses = []string{model.StatusSuspended, model.StatusExpired, model.StatusRevoked}
+
+// lockUsableLicense takes the licence row lock and refuses a licence that
+// stopped after the caller read it usable: an expiry, suspend or revoke
+// that committed in between must not be followed by a new device or
+// session.
+func lockUsableLicense(ctx context.Context, tx bun.IDB, licenseID string) error {
+	var status string
+	if err := tx.NewRaw("SELECT status FROM licenses WHERE id = ? FOR UPDATE", licenseID).Scan(ctx, &status); err != nil {
+		return err
+	}
+	if slices.Contains(stoppedStatuses, status) {
+		return ErrLicenseStopped
+	}
+	return nil
+}
 
 func (s *Store) CheckOutFloating(ctx context.Context, sess *model.FloatingSession) error {
 	if sess.ID == "" {
@@ -50,10 +75,7 @@ func (s *Store) CheckOutFloatingWithLimit(ctx context.Context, sess *model.Float
 	// FOR UPDATE on floating_sessions locks nothing when there are no
 	// rows yet, which would let two first-ever checkouts both pass the
 	// count and exceed the limit.
-	_, err = tx.NewRaw(`
-		SELECT id FROM licenses WHERE id = ? FOR UPDATE
-	`, sess.LicenseID).Exec(ctx)
-	if err != nil {
+	if err := lockUsableLicense(ctx, tx, sess.LicenseID); err != nil {
 		return false, err
 	}
 

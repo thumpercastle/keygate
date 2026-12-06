@@ -181,6 +181,16 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 				Meta:  responseMeta(),
 			}, nil
 		}
+		// Stopped between the read above and the licence lock: answer as
+		// that read would have.
+		if errors.Is(err, store.ErrLicenseStopped) {
+			if fresh, ferr := s.store.FindLicenseByID(ctx, lic.ID); ferr == nil {
+				if uerr := s.assertUsable(fresh); uerr != nil {
+					return nil, uerr
+				}
+			}
+			return nil, apperr.New(403, "LICENSE_INVALID", "license is not valid")
+		}
 		if err.Error() == "activation limit reached" {
 			middleware.LicenseActivations.WithLabelValues(lic.ProductID, "failed").Inc()
 			count, _ := s.store.CountActivations(ctx, lic.ID)
