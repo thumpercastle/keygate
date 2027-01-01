@@ -1,4 +1,5 @@
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react"
+import { showToast } from "@/components/toast"
 import { auth, ServiceUnavailableError } from "@/lib/api"
 
 interface AuthUser {
@@ -16,7 +17,7 @@ interface AuthContextType {
   // The server could not be reached to confirm the session. Not a
   // sign-out: show a retry screen, never the login redirect.
   unavailable: boolean
-  logout: () => Promise<void>
+  logout: () => Promise<boolean> // false: still signed in
   refetch: () => Promise<void>
 }
 
@@ -24,7 +25,7 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
   unavailable: false,
-  logout: async () => {},
+  logout: async () => false,
   refetch: async () => {},
 })
 
@@ -74,9 +75,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const logout = async () => {
-    await auth.logout()
+  // The server refuses a logout it could not carry out (the refresh
+  // token still stands), and the user stays signed in: tell them, or the
+  // menu item looks broken.
+  const logout = async (): Promise<boolean> => {
+    try {
+      await auth.logout()
+    } catch (e) {
+      // Only a 5xx or a network failure means the refresh token may
+      // still stand. A 401 that could not be renewed means the session
+      // is already gone: that is the logout done (and the request layer
+      // is already on its way to /login).
+      if (e instanceof ServiceUnavailableError) {
+        showToast(e.message, "error")
+        return false
+      }
+    }
     setUser(null)
+    return true
   }
 
   return (

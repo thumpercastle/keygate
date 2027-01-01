@@ -196,10 +196,13 @@ export const checkout = {
 }
 
 // ─── Invites (public, token-only) ───
-// The plain invite token IS the email-ownership proof — no session
-// required. Backend collapses bad/expired/already-accepted into one
-// generic error so an attacker can't probe token validity.
+// The plain invite token is what was mailed to the invitee — no session
+// required, and accepting starts none. Backend collapses
+// bad/expired/already-accepted into one generic error so an attacker
+// can't probe token validity.
 export const invites = {
+  // Looks the invitation up without accepting it.
+  preview: (token: string) => post<{ email: string; product_name?: string }>("/invites/preview", { token }),
   accept: (token: string) =>
     post<{ user_id: string; email: string; license_id: string; product_name?: string; role: string }>(
       "/invites/accept",

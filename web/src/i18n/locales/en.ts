@@ -21,13 +21,25 @@ const en = {
   "common.optional": "optional",
 
   // Accept-invite landing page
-  "acceptInvite.processing": "Accepting your invitation…",
+  "acceptInvite.loading": "Loading your invitation…",
+  "acceptInvite.loadFailed": "Couldn't load this invitation",
+  "acceptInvite.acceptFailed": "Couldn't accept the invitation",
+  "acceptInvite.tryAgainDesc": "Something went wrong. Please try again in a moment.",
+  "acceptInvite.inviteTitle": "Join {product}",
+  "acceptInvite.inviteTitleNoProduct": "Join the team",
+  "acceptInvite.inviteFor": "Invitation for {email}",
+  "acceptInvite.accept": "Accept invitation",
+  "acceptInvite.signInDesc": "Sign in with {email} to get your own license key.",
+  "acceptInvite.signIn": "Sign in",
+  "acceptInvite.switchDesc": "You're signed in as {current}. Sign in with {email} to use this license.",
+  "acceptInvite.switchAccount": "Switch account",
   "acceptInvite.missingToken": "Missing invite token",
   "acceptInvite.missingTokenDesc": "This URL doesn't carry a valid invitation token. Re-open the link from your email.",
   "acceptInvite.invalidTitle": "Invitation invalid or expired",
   "acceptInvite.invalidDesc":
     "This invitation has already been used, was revoked, or expired. Ask your team owner to send a fresh one.",
   "acceptInvite.acceptedTitle": "Welcome to {product}",
+  "acceptInvite.acceptedTitleNoProduct": "Invitation accepted",
   "acceptInvite.acceptedDesc": "You're in as {role}. Sign in to your portal to manage seats and licenses.",
   "acceptInvite.openPortal": "Open portal",
   // Desktop sign-in (emailed link)
