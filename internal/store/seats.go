@@ -232,9 +232,10 @@ func (s *Store) FindOpenSeatInvite(ctx context.Context, plainToken string) (*mod
 	}
 	seat := new(model.Seat)
 	err := s.DB.NewSelect().Model(seat).
-		Where("invite_token_hash = ?", HashSeatInviteToken(plainToken)).
-		Where("removed_at IS NULL AND accepted_at IS NULL").
-		Where("invite_expires_at > now()").
+		Relation("License.Plan").Relation("License.Product").
+		Where("seat.invite_token_hash = ?", HashSeatInviteToken(plainToken)).
+		Where("seat.removed_at IS NULL AND seat.accepted_at IS NULL").
+		Where("seat.invite_expires_at > statement_timestamp()").
 		Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSeatInviteInvalid
@@ -248,16 +249,14 @@ func (s *Store) FindOpenSeatInvite(ctx context.Context, plainToken string) (*mod
 // AcceptSeatInvite consumes a plain invite token. Atomically:
 //
 //   - looks up the seat by SHA256(plain)
-//   - rejects when removed, expired, or already accepted
+//   - rejects when removed, expired, already accepted, or the license is unusable
 //   - looks up or creates a user keyed off the SEAT's email (NOT
 //     anything client-supplied — the token is the email-ownership
 //     proof)
 //   - binds seat.user_id, seat.accepted_at, clears invite_token_hash
 //
-// Returns the resolved user + seat. ErrSeatInviteInvalid is the
-// caller-facing failure for any of: bad token, removed, expired,
-// already accepted; collapsing these into one sentinel avoids
-// telling an attacker whether a token "was real".
+// Returns the resolved user and seat with its license and product.
+// ErrSeatInviteInvalid covers all invite and license eligibility failures.
 func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model.User, *model.Seat, error) {
 	if plainToken == "" {
 		return nil, nil, ErrSeatInviteInvalid
@@ -274,13 +273,16 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	// Counting an invite after it expires must wait for a claim already
 	// in progress to commit, so it sees the seat as accepted.
 	var licenseID string
-	err = tx.NewRaw(`
-		SELECT license.id FROM licenses AS license
-		JOIN seats AS seat ON seat.license_id = license.id
-		WHERE seat.invite_token_hash = ? AND seat.removed_at IS NULL
-		FOR UPDATE OF license
-	`, hash).Scan(ctx, &licenseID)
+	err = tx.NewRaw(`SELECT license_id FROM seats
+		WHERE invite_token_hash = ? AND removed_at IS NULL`, hash).Scan(ctx, &licenseID)
 	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	lic, err := lockUsableLicense(ctx, tx, licenseID)
+	if errors.Is(err, ErrLicenseStopped) || errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrSeatInviteInvalid
 	}
 	if err != nil {
@@ -308,8 +310,12 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	if err != nil {
 		return nil, nil, err
 	}
-	if seat.InviteExpiresAt == nil || !now.Before(*seat.InviteExpiresAt) {
+	if seat.InviteExpiresAt == nil || !now.Before(*seat.InviteExpiresAt) || !lic.UsableAt(time.Now()) {
 		return nil, nil, ErrSeatInviteInvalid
+	}
+	lic.Product, err = FindProductByIDIn(ctx, tx, lic.ProductID)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Find-or-create user by the SEAT's email (not client input).
@@ -347,31 +353,13 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	seat.AcceptedAt = &now
 	seat.InviteTokenHash = ""
 	seat.InviteExpiresAt = nil
+	seat.License = lic
 
 	return user, seat, tx.Commit()
 }
 
-// ErrSeatInviteInvalid is the single failure sentinel for accept —
-// covers unknown / expired / removed / already-accepted tokens so
-// the public endpoint doesn't reveal which condition was hit.
+// ErrSeatInviteInvalid is the single failure sentinel for an unavailable invitation.
 var ErrSeatInviteInvalid = errors.New("seat invite invalid or expired")
-
-// RollbackSeatAccept undoes the AcceptSeatInvite UPDATE when a
-// post-accept policy check fails — e.g. the license is suspended.
-// We clear user_id + accepted_at so the seat row is recoverable
-// (the owner can re-invite the same email and the unique partial
-// index won't bite), but we deliberately leave invite_token_hash
-// + invite_expires_at NULL: the plaintext token has already been
-// processed once, so we don't keep it valid. The customer-facing
-// flow is: re-invite from the portal, which mints a fresh token.
-func (s *Store) RollbackSeatAccept(ctx context.Context, seatID string) error {
-	_, err := s.DB.NewUpdate().Model((*model.Seat)(nil)).
-		Set("user_id = NULL").
-		Set("accepted_at = NULL").
-		Where("id = ?", seatID).
-		Exec(ctx)
-	return err
-}
 
 func (s *Store) FindSeatByID(ctx context.Context, id string) (*model.Seat, error) {
 	seat := new(model.Seat)

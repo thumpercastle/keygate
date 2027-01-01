@@ -75,21 +75,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // The server refuses a logout it could not carry out (the refresh
-  // token still stands), and the user stays signed in: tell them, or the
-  // menu item looks broken.
+  // Only clear local account state after the API confirms sign-out.
   const logout = async (): Promise<boolean> => {
     try {
       await auth.logout()
     } catch (e) {
-      // Only a 5xx or a network failure means the refresh token may
-      // still stand. A 401 that could not be renewed means the session
-      // is already gone: that is the logout done (and the request layer
-      // is already on its way to /login).
-      if (e instanceof ServiceUnavailableError) {
-        showToast(e.message, "error")
-        return false
-      }
+      showToast(e instanceof Error ? e.message : "Could not sign out. Try again.", "error")
+      return false
     }
     setUser(null)
     return true

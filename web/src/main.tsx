@@ -32,7 +32,8 @@ import "./index.css"
 
 const queryClient = new QueryClient({
   mutationCache: new MutationCache({
-    onError: (error) => {
+    onError: (error, _variables, _onMutateResult, mutation) => {
+      if (mutation.meta?.handlesError) return
       showToast(error instanceof Error ? error.message : "An error occurred")
     },
   }),

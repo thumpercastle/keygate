@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -63,7 +65,7 @@ func TestInvitePreviewAndAccept(t *testing.T) {
 	}
 
 	w, out := post(h.AcceptInvite(svc), plain)
-	if w.Code != http.StatusOK || data(out)["email"] != seat.Email {
+	if w.Code != http.StatusOK || data(out)["email"] != seat.Email || data(out)["product_name"] != f.prodA.Name {
 		t.Fatalf("accept = %d %v, want 200", w.Code, out)
 	}
 	if cookies := w.Result().Cookies(); len(cookies) != 0 {
@@ -92,16 +94,40 @@ func TestInvitePreviewAndAccept(t *testing.T) {
 	}
 	invalid("a cancelled invitation", gone)
 
-	held, _ := invite("finn", time.Now().Add(time.Hour))
+	held, heldSeat := invite("finn", time.Now().Add(time.Hour))
 	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = ? WHERE id = ?", model.StatusSuspended, lic.ID).Exec(f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	invalid("an invitation to a suspended licence", held)
-	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = ? WHERE id = ?", model.StatusActive, lic.ID).Exec(f.ctx); err != nil {
+	rejectClaim := func() {
+		t.Helper()
+		w, out := post(h.AcceptInvite(svc), held)
+		if w.Code != http.StatusNotFound || errCode(out) != "SEAT_INVITE_INVALID" {
+			t.Fatalf("accept on an unusable licence = %d %v, want 404 SEAT_INVITE_INVALID", w.Code, out)
+		}
+		if _, err := f.s.FindUserByEmail(f.ctx, heldSeat.Email); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("rejected invitation looked up a user with error %v, want no user", err)
+		}
+	}
+	rejectClaim()
+
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = ?, valid_until = ? WHERE id = ?",
+		model.StatusActive, time.Now().Add(-8*24*time.Hour), lic.ID).Exec(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Previewing a suspended licence's invitation used nothing up.
+	invalid("an invitation to a licence past grace", held)
+	rejectClaim()
+
+	// A rejected claim leaves the token intact. A canceled license that
+	// is still paid through grants the same access on both endpoints.
+	if _, err := f.s.DB.NewRaw("UPDATE licenses SET status = ?, valid_until = ? WHERE id = ?",
+		model.StatusCanceled, time.Now().Add(time.Hour), lic.ID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	if w, _ := post(h.PreviewInvite(svc), held); w.Code != http.StatusOK {
-		t.Fatalf("the invitation was spent by a preview: %d", w.Code)
+		t.Fatalf("preview after restoring access = %d, want 200", w.Code)
+	}
+	if w, out := post(h.AcceptInvite(svc), held); w.Code != http.StatusOK || data(out)["email"] != heldSeat.Email {
+		t.Fatalf("accept after restoring access = %d %v, want 200", w.Code, out)
 	}
 }

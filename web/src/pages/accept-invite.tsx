@@ -15,11 +15,15 @@ import { errorCode, invites } from "@/lib/api"
 // sign anyone in; the invitee then signs in with a code, as everyone
 // does.
 export default function AcceptInvitePage() {
+  const [params] = useSearchParams()
+  const token = params.get("token") || ""
+  return <Invite key={token} token={token} />
+}
+
+function Invite({ token }: { token: string }) {
   const { t } = useI18n()
   const { user, logout } = useAuth()
   const navigate = useNavigate()
-  const [params] = useSearchParams()
-  const token = params.get("token") || ""
   const [switching, setSwitching] = useState(false)
 
   const preview = useQuery({
@@ -37,6 +41,7 @@ export default function AcceptInvitePage() {
   // shape so we don't try to distinguish the failure reason here.
   const accept = useMutation({
     mutationFn: () => invites.accept(token),
+    meta: { handlesError: true },
   })
 
   if (!token) {
@@ -87,7 +92,8 @@ export default function AcceptInvitePage() {
   const product = invite?.product_name
 
   if (accept.isSuccess) {
-    const email = invite?.email ?? accept.data.email
+    const email = accept.data.email
+    const acceptedProduct = accept.data.product_name ?? product
     const signedInAsInvitee = user && user.email.toLowerCase() === email.toLowerCase()
     const signIn = `/login?email=${encodeURIComponent(email)}`
     const role = accept.data.role === "admin" ? t("portal.roleAdmin") : t("portal.roleMember")
@@ -95,7 +101,9 @@ export default function AcceptInvitePage() {
       <Shell>
         <CheckCircle2 className="h-12 w-12 text-green-500" />
         <h3 className="text-xl font-semibold">
-          {product ? t("acceptInvite.acceptedTitle", { product }) : t("acceptInvite.acceptedTitleNoProduct")}
+          {acceptedProduct
+            ? t("acceptInvite.acceptedTitle", { product: acceptedProduct })
+            : t("acceptInvite.acceptedTitleNoProduct")}
         </h3>
         {signedInAsInvitee ? (
           <>

@@ -1012,14 +1012,11 @@ paths:
         whole account behind the address. The invitee then signs in with
         a login code (`POST /auth/otp/send`).
 
-        All failure modes (unknown / expired / removed / already
-        accepted token, or a license that is suspended / revoked /
-        canceled / expired) collapse to one opaque
-        `404 SEAT_INVITE_INVALID` so an attacker can't probe token
-        validity by response shape. When a policy check fails (e.g.
-        license suspended at accept time), the seat row is rolled
-        back to its pre-accept state and the token is consumed
-        anyway; the owner must re-invite to mint a fresh token.
+        An unknown, expired, removed or already accepted token, or a
+        license that no longer grants access, returns
+        `404 SEAT_INVITE_INVALID`. The license check runs before the
+        claim commits. A temporarily suspended license can accept the
+        original invitation once access is restored, until the invite expires.
 
         IP rate-limited to 60 requests/minute. No authentication
         header or cookie is required.
@@ -1052,7 +1049,7 @@ paths:
                       product_name: { type: string }
                       role: { type: string, enum: [admin, member] }
         "404":
-          description: Invalid, expired, already-used, or removed token (`SEAT_INVITE_INVALID`)
+          description: Invalid, expired, already-used, or removed token, or a license not usable now (`SEAT_INVITE_INVALID`)
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
           $ref: "#/components/responses/RateLimited"

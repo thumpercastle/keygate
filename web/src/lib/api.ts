@@ -59,7 +59,8 @@ async function request<T>(path: string, opts?: RequestInit, retried = false): Pr
   // The sign-up form answers 401 for a wrong code, not for a session: it
   // keeps its own error and is never renewed or sent to the login page.
   const signup = path.startsWith("/signup/")
-  const renewable = (!path.startsWith("/auth/") && !signup) || path === "/auth/logout"
+  const logout = path === "/auth/logout"
+  const renewable = (!path.startsWith("/auth/") && !signup) || logout
   if (res.status === 401 && !retried && renewable) {
     const outcome = await refreshSession()
     if (outcome === "ok") return request<T>(path, opts, true)
@@ -67,12 +68,15 @@ async function request<T>(path: string, opts?: RequestInit, retried = false): Pr
       // Not a sign-out: the session may well still be renewable.
       throw new ServiceUnavailableError("Could not renew your session right now. Check your connection and try again.")
     }
+    // An expired session with a rejected refresh is already signed out.
+    // Let the caller choose its sign-in destination.
+    if (logout) return undefined as T
   }
 
   // Could not renew: redirect to login
   if (res.status === 401 && !signup) {
     // Don't redirect if already on login page or fetching auth state
-    if (!window.location.pathname.startsWith("/login") && path !== "/portal/me") {
+    if (!logout && !window.location.pathname.startsWith("/login") && path !== "/portal/me") {
       window.location.href = "/login"
     }
     throw new Error("Session expired")
