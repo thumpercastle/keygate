@@ -36,8 +36,10 @@ All endpoints are under `/api/v1` and use the usual
 
 Request:
 ```json
-{"email", "product_id", "identifier", "label", "fingerprint"}
+{"email", "product_id", "product_ids", "identifier", "label", "fingerprint"}
 ```
+
+`product_ids` is optional. An app that accepts a licence for more than one product lists them in order of preference (at most 5). The server signs the address in under the first listed product where it holds a usable seat, and the signed token names that product. `product_id` stays required, so a server without this field keeps working with the same request; with no seat under any listed product the request is stored under `product_id`.
 
 Response:
 ```json

@@ -11,7 +11,7 @@ import (
 
 // SeatDeviceHandler serves seat-bound desktop sign-in:
 //
-//	POST /api/v1/license/seat/signin/start     {email, product_id, identifier, label, fingerprint}
+//	POST /api/v1/license/seat/signin/start     {email, product_id, product_ids?, identifier, label, fingerprint}
 //	POST /api/v1/license/seat/signin/poll      {request_id, poll_secret}
 //	POST /api/v1/license/seat/signin/describe  {token}   (the emailed page; read-only)
 //	POST /api/v1/license/seat/signin/approve   {token}   (the emailed page's button)
@@ -27,18 +27,21 @@ func NewSeatDeviceHandler(svc *service.SeatDeviceService) *SeatDeviceHandler {
 
 func (h *SeatDeviceHandler) Start(c *gin.Context) {
 	var req struct {
-		Email       string `json:"email" binding:"required"`
-		ProductID   string `json:"product_id" binding:"required"`
-		Identifier  string `json:"identifier" binding:"required"`
-		Label       string `json:"label"`
-		Fingerprint string `json:"fingerprint"`
+		Email     string `json:"email" binding:"required"`
+		ProductID string `json:"product_id" binding:"required"`
+		// ProductIDs is optional: the products the app accepts, in
+		// order of preference.
+		ProductIDs  []string `json:"product_ids"`
+		Identifier  string   `json:"identifier" binding:"required"`
+		Label       string   `json:"label"`
+		Fingerprint string   `json:"fingerprint"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "email, product_id and identifier are required")
 		return
 	}
 	res, err := h.svc.Start(c.Request.Context(), service.SigninStartInput{
-		Email: req.Email, ProductID: strings.TrimSpace(req.ProductID),
+		Email: req.Email, ProductID: strings.TrimSpace(req.ProductID), ProductIDs: req.ProductIDs,
 		Identifier: strings.TrimSpace(req.Identifier), Label: req.Label,
 		Fingerprint: strings.TrimSpace(req.Fingerprint), IPAddress: c.ClientIP(),
 	})

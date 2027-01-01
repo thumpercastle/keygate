@@ -55,11 +55,18 @@ const PollInterval = 3
 
 const maxSigninRequestsPer10Min = 3
 
+// maxSigninProducts bounds the seat lookups one request can cause.
+const maxSigninProducts = 5
+
 // ─── Start ───
 
 type SigninStartInput struct {
-	Email       string
-	ProductID   string
+	Email     string
+	ProductID string
+	// ProductIDs, when set, lists the products the app accepts, in
+	// order of preference. ProductID is still required, so a server
+	// that predates the list behaves as before.
+	ProductIDs  []string
 	Identifier  string
 	Label       string
 	Fingerprint string
@@ -90,9 +97,29 @@ func (s *SeatDeviceService) Start(ctx context.Context, in SigninStartInput) (*Si
 		return nil, apperr.New(429, "RATE_LIMITED", "too many sign-in requests, try again later")
 	}
 
-	holding, err := s.resolveHolding(ctx, in.ProductID, email)
-	if err != nil {
-		return nil, apperr.Internal(err)
+	if len(in.ProductIDs) > maxSigninProducts {
+		return nil, apperr.BadRequest("product_ids lists too many products")
+	}
+	// The first listed product where the address holds a usable seat
+	// becomes the request's product; approve and poll then never need
+	// the list. With no seat anywhere the named product stands.
+	candidates := in.ProductIDs
+	if len(candidates) == 0 {
+		candidates = []string{in.ProductID}
+	}
+	var holding *store.SeatHolding
+	for _, id := range candidates {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		h, err := s.resolveHolding(ctx, id, email)
+		if err != nil {
+			return nil, apperr.Internal(err)
+		}
+		if h != nil {
+			holding, in.ProductID = h, id
+			break
+		}
 	}
 
 	linkToken, linkHash, err := store.NewOpaqueSecret()
