@@ -331,4 +331,23 @@ func TestDateOnlyValidUntil_RefusedAfterImmediateCancel(t *testing.T) {
 	if err := s.DB.NewRaw("SELECT valid_until FROM licenses WHERE id = ?", active.ID).Scan(ctx, &got); err != nil || !got.Equal(periodEnd) {
 		t.Fatalf("active period-end valid_until=%v (err %v), want %v", got, err, periodEnd)
 	}
+
+	// A separate lifecycle write can land after the caller loaded the
+	// licence. The date-only write must carry the current status forward.
+	active.Status = model.StatusPastDue
+	if err := s.UpdateLicenseAndSubscription(ctx, active, "status"); err != nil {
+		t.Fatal(err)
+	}
+	stamp, err = s.StripeReadStamp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateLicenseFromSubscriptionRead(ctx, &model.License{
+		ID: active.ID, StripeSubscriptionID: asub, Status: model.StatusActive, ValidUntil: &periodEnd,
+	}, stamp, "valid_until"); err != nil {
+		t.Fatalf("period-end on a past-due licence: %v", err)
+	}
+	if status, _ := subscriptionState(t, s, ctx, active.ID); status != model.StatusPastDue {
+		t.Fatalf("subscription status after date-only write = %s, want past_due", status)
+	}
 }

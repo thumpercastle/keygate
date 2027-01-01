@@ -10,22 +10,32 @@ import (
 	"github.com/tabloy/keygate/internal/store"
 )
 
-// A caller reads the licence usable, then takes the licence lock to add
-// a device or session. An expiry, suspend or revoke that committed in
-// between must not be followed by a new device or session on a licence
-// that no longer works: each write re-reads the status under the lock.
+// Each write must re-check access under the lock, including when a
+// license has passed its paid-through date or grace period.
 func TestNewDeviceOrSessionRefusedOnceLicenceStopped(t *testing.T) {
 	s := setupTestDB(t)
 	t.Cleanup(func() { s.Close() })
 	ctx := context.Background()
 
-	for _, status := range []string{model.StatusExpired, model.StatusSuspended, model.StatusRevoked} {
-		t.Run(status, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		until  time.Duration
+	}{
+		{"expired", model.StatusExpired, time.Hour},
+		{"suspended", model.StatusSuspended, time.Hour},
+		{"revoked", model.StatusRevoked, time.Hour},
+		{"canceled immediately", model.StatusCanceled, -time.Second},
+		{"active past grace", model.StatusActive, -8 * 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
 			lic := newLicenseOn(t, s, ctx, "subscription", model.StatusActive, nil)
 			if err := s.ActivateWithinLimit(ctx, &model.Activation{LicenseID: lic.ID, Identifier: "before", IdentifierType: "device"}, 5); err != nil {
 				t.Fatalf("activate while active: %v", err)
 			}
-			if _, err := s.DB.NewRaw("UPDATE licenses SET status = ? WHERE id = ?", status, lic.ID).Exec(ctx); err != nil {
+			if _, err := s.DB.NewRaw("UPDATE licenses SET status = ?, valid_until = ? WHERE id = ?",
+				status, time.Now().Add(tc.until), lic.ID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
 
@@ -63,5 +73,22 @@ func TestNewDeviceOrSessionRefusedOnceLicenceStopped(t *testing.T) {
 				t.Errorf("%s licence has %d floating sessions, want 0", status, n)
 			}
 		})
+	}
+}
+
+func TestDeviceAndSessionAllowedOnPaidThroughCancellation(t *testing.T) {
+	s := setupTestDB(t)
+	t.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+	until := time.Now().Add(time.Hour)
+	lic := newLicenseOn(t, s, ctx, "subscription", model.StatusCanceled, &until)
+
+	if err := s.ActivateWithinLimit(ctx, &model.Activation{LicenseID: lic.ID, Identifier: "paid", IdentifierType: "device"}, 1); err != nil {
+		t.Fatalf("activate before paid-through cancellation: %v", err)
+	}
+	if _, err := s.CheckOutFloatingWithLimit(ctx, &model.FloatingSession{
+		LicenseID: lic.ID, Identifier: "paid", ExpiresAt: until,
+	}, 1); err != nil {
+		t.Fatalf("checkout before paid-through cancellation: %v", err)
 	}
 }

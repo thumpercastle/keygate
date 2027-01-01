@@ -109,6 +109,10 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 	if _, err := tx.NewRaw("SELECT id FROM licenses WHERE id = ? FOR UPDATE", seat.LicenseID).Exec(ctx); err != nil {
 		return "", err
 	}
+	now, err := databaseNow(ctx, tx)
+	if err != nil {
+		return "", err
+	}
 
 	// Existing live seat? Two sub-cases:
 	//
@@ -132,8 +136,8 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 		}
 		// An expired invite holds no seat (liveSeatsSQL); renewing it
 		// takes one, so it needs room like a new invite.
-		if existing.InviteExpiresAt != nil && !existing.InviteExpiresAt.After(time.Now()) {
-			if err := seatFitsIn(ctx, tx, seat.LicenseID, limit); err != nil {
+		if existing.InviteExpiresAt != nil && !now.Before(*existing.InviteExpiresAt) {
+			if err := seatFitsIn(ctx, tx, seat.LicenseID, limit, now); err != nil {
 				return "", err
 			}
 		}
@@ -158,7 +162,7 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 	}
 
 	// Capacity check — only seats that hold a place (liveSeatsSQL).
-	if err := seatFitsIn(ctx, tx, seat.LicenseID, limit); err != nil {
+	if err := seatFitsIn(ctx, tx, seat.LicenseID, limit, now); err != nil {
 		return "", err
 	}
 
@@ -243,19 +247,29 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// FOR UPDATE so a concurrent AddSeatWithinLimit rotation can't
-	// silently swap invite_token_hash + role under us while we're
-	// mid-accept. Without the lock, a recipient holding the OLD
-	// token could observe the row pre-rotation, then UPDATE after
-	// the rotating tx commits — claiming the seat with the old
-	// token AND inheriting the new role / occupant intent. We
-	// re-check the hash after locking because the row's hash might
-	// have rotated to something else between SELECT and lock
-	// acquisition; the seat is only "the invite we were sent" if
-	// the hash STILL matches what the token hashes to.
+	// Hold the same parent lock as invitations and desktop approval.
+	// Counting an invite after it expires must wait for a claim already
+	// in progress to commit, so it sees the seat as accepted.
+	var licenseID string
+	err = tx.NewRaw(`
+		SELECT license.id FROM licenses AS license
+		JOIN seats AS seat ON seat.license_id = license.id
+		WHERE seat.invite_token_hash = ? AND seat.removed_at IS NULL
+		FOR UPDATE OF license
+	`, hash).Scan(ctx, &licenseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A re-invite can rotate the token before we acquire the parent
+	// lock. Look it up again under the lock and lock the seat against
+	// concurrent removal.
 	seat := new(model.Seat)
 	err = tx.NewSelect().Model(seat).
-		Where("invite_token_hash = ?", hash).
+		Where("license_id = ? AND invite_token_hash = ?", licenseID, hash).
 		For("UPDATE").
 		Scan(ctx)
 	if err != nil {
@@ -264,15 +278,14 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 		}
 		return nil, nil, err
 	}
-	if seat.InviteTokenHash != hash {
-		// Rotated out from under us → the old token is no longer
-		// the authoritative invite. Same opaque error as wrong token.
-		return nil, nil, ErrSeatInviteInvalid
-	}
 	if seat.RemovedAt != nil || seat.AcceptedAt != nil {
 		return nil, nil, ErrSeatInviteInvalid
 	}
-	if seat.InviteExpiresAt == nil || seat.InviteExpiresAt.Before(time.Now()) {
+	now, err := databaseNow(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if seat.InviteExpiresAt == nil || !now.Before(*seat.InviteExpiresAt) {
 		return nil, nil, ErrSeatInviteInvalid
 	}
 
@@ -298,7 +311,6 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 		return nil, nil, err
 	}
 
-	now := time.Now()
 	if _, err := tx.NewUpdate().Model((*model.Seat)(nil)).
 		Set("user_id = ?", user.ID).
 		Set("accepted_at = ?", now).
@@ -371,22 +383,22 @@ func (s *Store) ListSeats(ctx context.Context, licenseID string, p Page) ([]*mod
 // (removed_at stays NULL), so counting them would let unanswered invites
 // fill a licence's seats for good. (Upstream ac2268c.)
 const liveSeatsSQL = `SELECT COUNT(*) FROM seats WHERE license_id = ? AND removed_at IS NULL
-	AND (accepted_at IS NOT NULL OR invite_expires_at IS NULL OR invite_expires_at > now())`
+	AND (accepted_at IS NOT NULL OR invite_expires_at IS NULL OR invite_expires_at > ?)`
 
 func (s *Store) CountActiveSeats(ctx context.Context, licenseID string) (int, error) {
 	var n int
-	err := s.DB.NewRaw(liveSeatsSQL, licenseID).Scan(ctx, &n)
+	err := s.DB.NewRaw(liveSeatsSQL, licenseID, bun.Safe("statement_timestamp()")).Scan(ctx, &n)
 	return n, err
 }
 
 // seatFitsIn reports ErrSeatLimitReached when the licence's live seats
 // already fill limit. Run it under the licence row lock.
-func seatFitsIn(ctx context.Context, db bun.IDB, licenseID string, limit model.Limit) error {
+func seatFitsIn(ctx context.Context, db bun.IDB, licenseID string, limit model.Limit, now time.Time) error {
 	if limit.Unlimited {
 		return nil
 	}
 	var n int
-	if err := db.NewRaw(liveSeatsSQL, licenseID).Scan(ctx, &n); err != nil {
+	if err := db.NewRaw(liveSeatsSQL, licenseID, now).Scan(ctx, &n); err != nil {
 		return err
 	}
 	if n >= limit.Value {

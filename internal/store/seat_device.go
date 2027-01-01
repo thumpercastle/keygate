@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/uptrace/bun"
@@ -195,11 +194,8 @@ type ApproveParams struct {
 	LicenseID string
 	SeatID    string // empty: the owner's own seat
 	Policy    model.SeatDevicePolicy
-	// Invitations is the licence's invitation cap: a sign-in that
-	// accepts an expired invite takes a seat only within it.
-	Invitations model.Limit
-	IPAddress   string
-	Now         time.Time
+	IPAddress string
+	Now       time.Time
 }
 
 // ApproveOutcome reports what approval did.
@@ -261,14 +257,12 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 			return ErrSigninNotPending
 		}
 
-		lic := new(model.License)
-		if err := tx.NewSelect().Model(lic).Where("id = ?", p.LicenseID).
-			For("UPDATE").Scan(ctx); err != nil {
-			return err
-		}
-		// Read usable before the lock; stopped since, it holds no seat.
-		if slices.Contains(stoppedStatuses, lic.Status) {
+		lic, err := lockUsableLicense(ctx, tx, p.LicenseID)
+		if errors.Is(err, ErrLicenseStopped) {
 			return ErrSeatGone
+		}
+		if err != nil {
+			return err
 		}
 		email := req.Email
 
@@ -292,12 +286,19 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 			if seat.AcceptedAt == nil {
 				// An expired invite holds no place (liveSeatsSQL), so
 				// accepting it takes one: only while the licence has room.
-				if seat.InviteExpiresAt != nil && !p.Now.Before(*seat.InviteExpiresAt) {
-					if err := seatFitsIn(ctx, tx, lic.ID, p.Invitations); err != nil {
+				if seat.InviteExpiresAt != nil {
+					now, err := databaseNow(ctx, tx)
+					if err != nil {
+						return err
+					}
+					if !now.Before(*seat.InviteExpiresAt) {
+						err = seatFitsIn(ctx, tx, lic.ID, lic.EffectiveLimits().Invitations, now)
 						if errors.Is(err, ErrSeatLimitReached) {
 							return ErrSeatGone
 						}
-						return err
+						if err != nil {
+							return err
+						}
 					}
 				}
 				if err := acceptSeatIn(ctx, tx, seat, p.Now); err != nil {
@@ -341,7 +342,7 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 
 		// A device new to this seat. Is it a move?
 		var lastIdentifier string
-		err := tx.NewRaw(`SELECT identifier FROM seat_device_events
+		err = tx.NewRaw(`SELECT identifier FROM seat_device_events
 			WHERE license_id = ? AND email = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
 			lic.ID, email).Scan(ctx, &lastIdentifier)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

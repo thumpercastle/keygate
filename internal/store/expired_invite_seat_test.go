@@ -54,12 +54,19 @@ func TestSeatSigninOnExpiredInviteRespectsTheLimit(t *testing.T) {
 	ctx := context.Background()
 	lic := newLicenseOn(t, s, ctx, "subscription", model.StatusActive, nil)
 	one := model.Limit{Value: 1}
+	setCap := func(cap int) {
+		t.Helper()
+		if _, err := s.DB.NewRaw("UPDATE plans SET max_seats = ? WHERE id = ?", cap, lic.PlanID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCap(1)
 
 	staleSeat := seedExpiredInvite(t, s, ctx, lic, "late-"+lic.Email, one)
 	if _, err := s.AddSeatWithinCap(ctx, liveInvite(lic, "taker-"+lic.Email), one); err != nil {
 		t.Fatal(err)
 	}
-	approve := func(identifier string, limit model.Limit) error {
+	approve := func(identifier string, now time.Time) error {
 		t.Helper()
 		token := "invite-link-" + identifier + "-" + lic.ID
 		if err := s.CreateDesktopSignin(ctx, &model.DesktopSigninRequest{
@@ -71,19 +78,51 @@ func TestSeatSigninOnExpiredInviteRespectsTheLimit(t *testing.T) {
 		}
 		_, err := s.ApproveDesktopSignin(ctx, store.ApproveParams{
 			LinkToken: token, LicenseID: lic.ID, SeatID: staleSeat.ID,
-			Policy: lic.SeatDevicePolicy(), Invitations: limit, Now: time.Now(),
+			Policy: lic.SeatDevicePolicy(), Now: now,
 		})
 		return err
 	}
 
-	if err := approve("late-pc-1", one); !errors.Is(err, store.ErrSeatGone) {
+	if err := approve("late-pc-1", time.Now()); !errors.Is(err, store.ErrSeatGone) {
 		t.Fatalf("sign-in on an expired invite with the seat taken = %v, want ErrSeatGone", err)
 	}
-	if err := approve("late-pc-2", model.Limit{Value: 2}); err != nil {
+	if err := approve("late-pc-2", staleSeat.InviteExpiresAt.Add(-time.Minute)); !errors.Is(err, store.ErrSeatGone) {
+		t.Fatalf("sign-in with an earlier request timestamp = %v, want ErrSeatGone", err)
+	}
+	setCap(2)
+	if err := approve("late-pc-3", time.Now()); err != nil {
 		t.Fatalf("sign-in on an expired invite with room = %v, want it accepted", err)
 	}
 	if n, _ := s.CountActiveSeats(ctx, lic.ID); n != 2 {
 		t.Errorf("active seats after the late sign-in = %d, want 2", n)
+	}
+}
+
+func TestAcceptSeatInviteKeepsItsReservedPlace(t *testing.T) {
+	s := setupTestDB(t)
+	t.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+	lic := newLicenseOn(t, s, ctx, "subscription", model.StatusActive, nil)
+	one := model.Limit{Value: 1}
+
+	token, hash := store.GenerateSeatInviteToken()
+	invite := liveInvite(lic, "claim-"+lic.Email)
+	invite.InviteTokenHash = hash
+	if _, err := s.AddSeatWithinCap(ctx, invite, one); err != nil {
+		t.Fatal(err)
+	}
+	user, seat, err := s.AcceptSeatInvite(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seat.ID != invite.ID || seat.AcceptedAt == nil || seat.UserID != user.ID {
+		t.Fatalf("accepted seat = %+v, want invite bound to user %s", seat, user.ID)
+	}
+	if _, _, err := s.AcceptSeatInvite(ctx, token); !errors.Is(err, store.ErrSeatInviteInvalid) {
+		t.Fatalf("accept the same token again: got %v, want ErrSeatInviteInvalid", err)
+	}
+	if _, err := s.AddSeatWithinCap(ctx, liveInvite(lic, "other-"+lic.Email), one); !errors.Is(err, store.ErrSeatLimitReached) {
+		t.Fatalf("invite while the seat is occupied: got %v, want ErrSeatLimitReached", err)
 	}
 }
 

@@ -1074,11 +1074,13 @@ func updateLicenseAndSubscriptionIn(ctx context.Context, tx bun.Tx, lic *model.L
 		return ErrLicenseRestricted
 	}
 
-	// Sync subscription status if one exists
+	// Partial writes can carry an older status than the locked licence.
+	// Sync the stored status rather than copying the caller's snapshot.
 	if _, err := tx.NewRaw(`
-		UPDATE subscriptions SET status = ?, updated_at = now()
-		WHERE license_id = ? AND status != ?
-	`, lic.Status, lic.ID, lic.Status).Exec(ctx); err != nil {
+		UPDATE subscriptions AS sub SET status = license.status, updated_at = now()
+		FROM licenses AS license
+		WHERE license.id = ? AND sub.license_id = license.id AND sub.status <> license.status
+	`, lic.ID).Exec(ctx); err != nil {
 		// Non-fatal: subscription may not exist
 		slog.Warn("sync subscription status failed", "license_id", lic.ID, "error", err)
 	}
@@ -1506,7 +1508,7 @@ func (s *Store) FindLicensesForRenewalReminder(ctx context.Context, from, to tim
 // The database clock, not this process's, so instances whose clocks
 // drift still agree on the order.
 func (s *Store) StripeReadStamp(ctx context.Context) (time.Time, error) {
-	return ledgerStamp(ctx, s.DB)
+	return databaseNow(ctx, s.DB)
 }
 
 // SetSubscriptionCancelScheduled records what Stripe says about a
@@ -1956,6 +1958,8 @@ func (s *Store) CreateOTPCode(ctx context.Context, otp *model.OTPCode) error {
 // the ten-minute window.
 const OTPCodesPerWindow = 3
 
+const recentOTPCodes = "email = ? AND created_at > statement_timestamp() - interval '10 minutes'"
+
 // CreateOTPCodeWithinLimit stores the code unless the address already has
 // OTPCodesPerWindow codes from the last ten minutes, and reports whether
 // it was stored. The count and the insert run under one per-address lock:
@@ -1971,7 +1975,7 @@ func (s *Store) CreateOTPCodeWithinLimit(ctx context.Context, otp *model.OTPCode
 			return err
 		}
 		count, err := tx.NewSelect().Model((*model.OTPCode)(nil)).
-			Where("email = ? AND created_at > now() - interval '10 minutes'", otp.Email).
+			Where(recentOTPCodes, otp.Email).
 			Count(ctx)
 		if err != nil {
 			return err
@@ -1979,7 +1983,10 @@ func (s *Store) CreateOTPCodeWithinLimit(ctx context.Context, otp *model.OTPCode
 		if count >= OTPCodesPerWindow {
 			return nil
 		}
-		if _, err := tx.NewInsert().Model(otp).Exec(ctx); err != nil {
+		// A transaction can wait for the lock. Stamp the code when the
+		// insert runs so the rate-limit window covers the full interval.
+		if _, err := tx.NewInsert().Model(otp).
+			Value("created_at", "statement_timestamp()").Exec(ctx); err != nil {
 			return err
 		}
 		stored = true
@@ -1990,7 +1997,7 @@ func (s *Store) CreateOTPCodeWithinLimit(ctx context.Context, otp *model.OTPCode
 
 func (s *Store) CountRecentOTPCodes(ctx context.Context, email string) (int, error) {
 	count, err := s.DB.NewSelect().Model((*model.OTPCode)(nil)).
-		Where("email = ? AND created_at > now() - interval '10 minutes'", email).
+		Where(recentOTPCodes, email).
 		Count(ctx)
 	return count, err
 }
@@ -2272,7 +2279,7 @@ func (s *Store) ActivateWithinLimit(ctx context.Context, act *model.Activation, 
 	defer tx.Rollback()
 
 	// Lock the license row to serialize concurrent activations
-	if err := lockUsableLicense(ctx, tx, act.LicenseID); err != nil {
+	if _, err := lockUsableLicense(ctx, tx, act.LicenseID); err != nil {
 		return err
 	}
 
@@ -2310,6 +2317,28 @@ func (s *Store) ActivateWithinLimit(ctx context.Context, act *model.Activation, 
 	}
 
 	return tx.Commit()
+}
+
+// ErrLicenseStopped reports that a license no longer grants access.
+var ErrLicenseStopped = errors.New("license is no longer usable")
+
+// lockUsableLicense reads the current license and its plan after taking
+// the license lock. The plan and paid-through date determine when access ends.
+func lockUsableLicense(ctx context.Context, tx bun.Tx, licenseID string) (*model.License, error) {
+	lic := new(model.License)
+	if err := tx.NewSelect().Model(lic).Where("id = ?", licenseID).For("UPDATE").Scan(ctx); err != nil {
+		return nil, err
+	}
+	if lic.PlanID != "" {
+		lic.Plan = new(model.Plan)
+		if err := tx.NewSelect().Model(lic.Plan).Where("id = ?", lic.PlanID).Scan(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if !lic.UsableAt(time.Now()) {
+		return nil, ErrLicenseStopped
+	}
+	return lic, nil
 }
 
 // ─── Email Queue ───
@@ -2831,17 +2860,9 @@ func FeedGatingLockIn(ctx context.Context, tx bun.IDB, productID string) error {
 	return err
 }
 
-// ledgerStamp is the instant a renewal row is recorded at. The ledger
-// is replayed in created_at order and each row's dates are recomputed
-// from its own stamp, so the order it records must be the order the
-// renewals were actually applied in. Taken here — after the caller
-// has the license row lock, and from the database clock rather than
-// the replica's — because a time read before the lock can be
-// overtaken: the transaction that computed it first may commit
-// second, and two replicas need not agree on the clock at all. Rows
-// for one license are written under that lock, so their stamps are
-// strictly ordered.
-func ledgerStamp(ctx context.Context, tx bun.IDB) (time.Time, error) {
+// databaseNow reads the database wall clock at the call, including time
+// spent waiting on locks after the transaction began.
+func databaseNow(ctx context.Context, tx bun.IDB) (time.Time, error) {
 	var t time.Time
 	err := tx.NewRaw("SELECT clock_timestamp()").Scan(ctx, &t)
 	return t, err
@@ -2866,7 +2887,8 @@ func ApplyLicenseRenewalIn(ctx context.Context, tx bun.IDB, r *model.LicenseRene
 	if err := tx.NewSelect().Model(lic).Where("id = ?", r.LicenseID).For("UPDATE").Scan(ctx); err != nil {
 		return err
 	}
-	now, err := ledgerStamp(ctx, tx)
+	// The ledger replays in timestamp order, so stamp after locking.
+	now, err := databaseNow(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -2918,7 +2940,7 @@ func RecordRefundedRenewalIn(ctx context.Context, tx bun.IDB, r *model.LicenseRe
 	if err := tx.NewSelect().Model(lic).Where("id = ?", r.LicenseID).For("UPDATE").Scan(ctx); err != nil {
 		return err
 	}
-	now, err := ledgerStamp(ctx, tx)
+	now, err := databaseNow(ctx, tx)
 	if err != nil {
 		return err
 	}
