@@ -9,6 +9,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/uptrace/bun"
+
 	"github.com/tabloy/keygate/internal/model"
 )
 
@@ -107,6 +109,10 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 	if _, err := tx.NewRaw("SELECT id FROM licenses WHERE id = ? FOR UPDATE", seat.LicenseID).Exec(ctx); err != nil {
 		return "", err
 	}
+	now, err := databaseNow(ctx, tx)
+	if err != nil {
+		return "", err
+	}
 
 	// Existing live seat? Two sub-cases:
 	//
@@ -128,6 +134,13 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 			*seat = *existing
 			return SeatExisted, tx.Commit()
 		}
+		// An expired invite holds no seat (liveSeatsSQL); renewing it
+		// takes one, so it needs room like a new invite.
+		if existing.InviteExpiresAt != nil && !now.Before(*existing.InviteExpiresAt) {
+			if err := seatFitsIn(ctx, tx, seat.LicenseID, limit, now); err != nil {
+				return "", err
+			}
+		}
 		// Pending re-invite → rotate token, refresh expiry, allow
 		// role upgrade. user_id / accepted_at remain NULL.
 		if _, err := tx.NewUpdate().Model((*model.Seat)(nil)).
@@ -148,18 +161,9 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 		return "", err
 	}
 
-	// Capacity check — only count rows that aren't soft-deleted.
-	if !limit.Unlimited {
-		var count int
-		if err := tx.NewRaw(
-			"SELECT COUNT(*) FROM seats WHERE license_id = ? AND removed_at IS NULL",
-			seat.LicenseID,
-		).Scan(ctx, &count); err != nil {
-			return "", err
-		}
-		if count >= limit.Value {
-			return "", ErrSeatLimitReached
-		}
+	// Capacity check — only seats that hold a place (liveSeatsSQL).
+	if err := seatFitsIn(ctx, tx, seat.LicenseID, limit, now); err != nil {
+		return "", err
 	}
 
 	// The caller passes seat.InviteTokenHash + seat.InviteExpiresAt
@@ -218,19 +222,41 @@ func (s *Store) AddSeatWithinCap(ctx context.Context, seat *model.Seat, limit mo
 	return SeatCreated, tx.Commit()
 }
 
+// FindOpenSeatInvite returns the invitation a token names while it can
+// still be accepted (not accepted, removed or expired). It changes
+// nothing: the invite page shows what is being accepted before the
+// invitee confirms. ErrSeatInviteInvalid otherwise.
+func (s *Store) FindOpenSeatInvite(ctx context.Context, plainToken string) (*model.Seat, error) {
+	if plainToken == "" {
+		return nil, ErrSeatInviteInvalid
+	}
+	seat := new(model.Seat)
+	err := s.DB.NewSelect().Model(seat).
+		Relation("License.Plan").Relation("License.Product").
+		Where("seat.invite_token_hash = ?", HashSeatInviteToken(plainToken)).
+		Where("seat.removed_at IS NULL AND seat.accepted_at IS NULL").
+		Where("seat.invite_expires_at > statement_timestamp()").
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	return seat, nil
+}
+
 // AcceptSeatInvite consumes a plain invite token. Atomically:
 //
 //   - looks up the seat by SHA256(plain)
-//   - rejects when removed, expired, or already accepted
+//   - rejects when removed, expired, already accepted, or the license is unusable
 //   - looks up or creates a user keyed off the SEAT's email (NOT
 //     anything client-supplied — the token is the email-ownership
 //     proof)
 //   - binds seat.user_id, seat.accepted_at, clears invite_token_hash
 //
-// Returns the resolved user + seat. ErrSeatInviteInvalid is the
-// caller-facing failure for any of: bad token, removed, expired,
-// already accepted; collapsing these into one sentinel avoids
-// telling an attacker whether a token "was real".
+// Returns the resolved user and seat with its license and product.
+// ErrSeatInviteInvalid covers all invite and license eligibility failures.
 func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model.User, *model.Seat, error) {
 	if plainToken == "" {
 		return nil, nil, ErrSeatInviteInvalid
@@ -243,19 +269,32 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// FOR UPDATE so a concurrent AddSeatWithinLimit rotation can't
-	// silently swap invite_token_hash + role under us while we're
-	// mid-accept. Without the lock, a recipient holding the OLD
-	// token could observe the row pre-rotation, then UPDATE after
-	// the rotating tx commits — claiming the seat with the old
-	// token AND inheriting the new role / occupant intent. We
-	// re-check the hash after locking because the row's hash might
-	// have rotated to something else between SELECT and lock
-	// acquisition; the seat is only "the invite we were sent" if
-	// the hash STILL matches what the token hashes to.
+	// Hold the same parent lock as invitations and desktop approval.
+	// Counting an invite after it expires must wait for a claim already
+	// in progress to commit, so it sees the seat as accepted.
+	var licenseID string
+	err = tx.NewRaw(`SELECT license_id FROM seats
+		WHERE invite_token_hash = ? AND removed_at IS NULL`, hash).Scan(ctx, &licenseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	lic, err := lockUsableLicense(ctx, tx, licenseID)
+	if errors.Is(err, ErrLicenseStopped) || errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrSeatInviteInvalid
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A re-invite can rotate the token before we acquire the parent
+	// lock. Look it up again under the lock and lock the seat against
+	// concurrent removal.
 	seat := new(model.Seat)
 	err = tx.NewSelect().Model(seat).
-		Where("invite_token_hash = ?", hash).
+		Where("license_id = ? AND invite_token_hash = ?", licenseID, hash).
 		For("UPDATE").
 		Scan(ctx)
 	if err != nil {
@@ -264,16 +303,19 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 		}
 		return nil, nil, err
 	}
-	if seat.InviteTokenHash != hash {
-		// Rotated out from under us → the old token is no longer
-		// the authoritative invite. Same opaque error as wrong token.
-		return nil, nil, ErrSeatInviteInvalid
-	}
 	if seat.RemovedAt != nil || seat.AcceptedAt != nil {
 		return nil, nil, ErrSeatInviteInvalid
 	}
-	if seat.InviteExpiresAt == nil || seat.InviteExpiresAt.Before(time.Now()) {
+	now, err := databaseNow(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if seat.InviteExpiresAt == nil || !now.Before(*seat.InviteExpiresAt) || !lic.UsableAt(time.Now()) {
 		return nil, nil, ErrSeatInviteInvalid
+	}
+	lic.Product, err = FindProductByIDIn(ctx, tx, lic.ProductID)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Find-or-create user by the SEAT's email (not client input).
@@ -298,7 +340,6 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 		return nil, nil, err
 	}
 
-	now := time.Now()
 	if _, err := tx.NewUpdate().Model((*model.Seat)(nil)).
 		Set("user_id = ?", user.ID).
 		Set("accepted_at = ?", now).
@@ -312,31 +353,13 @@ func (s *Store) AcceptSeatInvite(ctx context.Context, plainToken string) (*model
 	seat.AcceptedAt = &now
 	seat.InviteTokenHash = ""
 	seat.InviteExpiresAt = nil
+	seat.License = lic
 
 	return user, seat, tx.Commit()
 }
 
-// ErrSeatInviteInvalid is the single failure sentinel for accept —
-// covers unknown / expired / removed / already-accepted tokens so
-// the public endpoint doesn't reveal which condition was hit.
+// ErrSeatInviteInvalid is the single failure sentinel for an unavailable invitation.
 var ErrSeatInviteInvalid = errors.New("seat invite invalid or expired")
-
-// RollbackSeatAccept undoes the AcceptSeatInvite UPDATE when a
-// post-accept policy check fails — e.g. the license is suspended.
-// We clear user_id + accepted_at so the seat row is recoverable
-// (the owner can re-invite the same email and the unique partial
-// index won't bite), but we deliberately leave invite_token_hash
-// + invite_expires_at NULL: the plaintext token has already been
-// processed once, so we don't keep it valid. The customer-facing
-// flow is: re-invite from the portal, which mints a fresh token.
-func (s *Store) RollbackSeatAccept(ctx context.Context, seatID string) error {
-	_, err := s.DB.NewUpdate().Model((*model.Seat)(nil)).
-		Set("user_id = NULL").
-		Set("accepted_at = NULL").
-		Where("id = ?", seatID).
-		Exec(ctx)
-	return err
-}
 
 func (s *Store) FindSeatByID(ctx context.Context, id string) (*model.Seat, error) {
 	seat := new(model.Seat)
@@ -365,9 +388,34 @@ func (s *Store) ListSeats(ctx context.Context, licenseID string, p Page) ([]*mod
 	return out, total, nil
 }
 
+// liveSeatsSQL counts the seats that hold a place on a licence: accepted
+// ones, and pending invites still inside their window. An invite that
+// expired unanswered holds nothing; nothing sweeps those rows away
+// (removed_at stays NULL), so counting them would let unanswered invites
+// fill a licence's seats for good. (Upstream ac2268c.)
+const liveSeatsSQL = `SELECT COUNT(*) FROM seats WHERE license_id = ? AND removed_at IS NULL
+	AND (accepted_at IS NOT NULL OR invite_expires_at IS NULL OR invite_expires_at > ?)`
+
 func (s *Store) CountActiveSeats(ctx context.Context, licenseID string) (int, error) {
-	return s.DB.NewSelect().Model((*model.Seat)(nil)).
-		Where("license_id = ? AND removed_at IS NULL", licenseID).Count(ctx)
+	var n int
+	err := s.DB.NewRaw(liveSeatsSQL, licenseID, bun.Safe("statement_timestamp()")).Scan(ctx, &n)
+	return n, err
+}
+
+// seatFitsIn reports ErrSeatLimitReached when the licence's live seats
+// already fill limit. Run it under the licence row lock.
+func seatFitsIn(ctx context.Context, db bun.IDB, licenseID string, limit model.Limit, now time.Time) error {
+	if limit.Unlimited {
+		return nil
+	}
+	var n int
+	if err := db.NewRaw(liveSeatsSQL, licenseID, now).Scan(ctx, &n); err != nil {
+		return err
+	}
+	if n >= limit.Value {
+		return ErrSeatLimitReached
+	}
+	return nil
 }
 
 func (s *Store) RemoveSeat(ctx context.Context, id string) error {

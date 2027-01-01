@@ -1147,29 +1147,9 @@ func DownloadFilename(rel *model.Release, a *model.ReleaseArtifact) string {
 		ext)
 }
 
-// IsLicenseUsable mirrors LicenseService.assertUsable's logic for download
-// gating. Exported so handlers can share the same check.
+// IsLicenseUsable is the lifecycle check shared by SDK and download handlers.
 func IsLicenseUsable(lic *model.License) bool {
-	now := time.Now()
-	graceDays := 7
-	if lic.Plan != nil {
-		graceDays = lic.Plan.GraceDays
-	}
-	switch lic.Status {
-	case model.StatusActive, model.StatusTrialing, model.StatusPastDue:
-		if lic.ValidUntil == nil {
-			return true
-		}
-		if now.Before(*lic.ValidUntil) {
-			return true
-		}
-		grace := time.Duration(graceDays) * 24 * time.Hour
-		return now.Before(lic.ValidUntil.Add(grace))
-	case model.StatusCanceled:
-		return lic.ValidUntil != nil && now.Before(*lic.ValidUntil)
-	default:
-		return false
-	}
+	return lic.UsableAt(time.Now())
 }
 
 // dispatchWebhook fires a release-level lifecycle event.

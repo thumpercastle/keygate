@@ -50,10 +50,7 @@ func (s *Store) CheckOutFloatingWithLimit(ctx context.Context, sess *model.Float
 	// FOR UPDATE on floating_sessions locks nothing when there are no
 	// rows yet, which would let two first-ever checkouts both pass the
 	// count and exceed the limit.
-	_, err = tx.NewRaw(`
-		SELECT id FROM licenses WHERE id = ? FOR UPDATE
-	`, sess.LicenseID).Exec(ctx)
-	if err != nil {
+	if _, err := lockUsableLicense(ctx, tx, sess.LicenseID); err != nil {
 		return false, err
 	}
 

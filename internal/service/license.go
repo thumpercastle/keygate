@@ -181,6 +181,16 @@ func (s *LicenseService) Activate(ctx context.Context, in ActivateInput) (*Activ
 				Meta:  responseMeta(),
 			}, nil
 		}
+		// Stopped between the read above and the licence lock: answer as
+		// that read would have.
+		if errors.Is(err, store.ErrLicenseStopped) {
+			if fresh, ferr := s.store.FindLicenseByID(ctx, lic.ID); ferr == nil {
+				if uerr := s.assertUsable(fresh); uerr != nil {
+					return nil, uerr
+				}
+			}
+			return nil, apperr.New(403, "LICENSE_INVALID", "license is not valid")
+		}
 		if err.Error() == "activation limit reached" {
 			middleware.LicenseActivations.WithLabelValues(lic.ProductID, "failed").Inc()
 			count, _ := s.store.CountActivations(ctx, lic.ID)
@@ -557,27 +567,18 @@ func LicenseUsable(lic *model.License) error {
 }
 
 func (s *LicenseService) assertUsable(lic *model.License) error {
-	now := time.Now()
-	switch lic.Status {
-	case model.StatusActive, model.StatusTrialing, model.StatusPastDue:
-		if lic.ValidUntil != nil && now.After(*lic.ValidUntil) {
-			grace := time.Duration(s.effectiveGraceDays(lic)) * 24 * time.Hour
-			if now.After(lic.ValidUntil.Add(grace)) {
-				return apperr.New(403, "LICENSE_EXPIRED", "license has expired")
-			}
-		}
+	if lic.UsableAt(time.Now()) {
 		return nil
+	}
+	switch lic.Status {
+	case model.StatusActive, model.StatusTrialing, model.StatusPastDue, model.StatusExpired:
+		return apperr.New(403, "LICENSE_EXPIRED", "license has expired")
 	case model.StatusCanceled:
-		if lic.ValidUntil != nil && now.Before(*lic.ValidUntil) {
-			return nil
-		}
 		return apperr.New(403, "LICENSE_CANCELED", "license has been canceled")
 	case model.StatusSuspended:
 		return apperr.New(403, "LICENSE_SUSPENDED", "license has been suspended")
 	case model.StatusRevoked:
 		return apperr.New(403, "LICENSE_REVOKED", "license has been revoked")
-	case model.StatusExpired:
-		return apperr.New(403, "LICENSE_EXPIRED", "license has expired")
 	default:
 		return apperr.New(403, "LICENSE_INVALID", "license is not valid")
 	}
@@ -588,10 +589,7 @@ func (s *LicenseService) maxActivations(lic *model.License) int {
 }
 
 func (s *LicenseService) graceDays(lic *model.License) int {
-	if lic.Plan != nil {
-		return lic.Plan.GraceDays
-	}
-	return 7
+	return lic.GraceDays()
 }
 
 // effectiveGraceDays is the grace this licence actually gets, which is

@@ -175,14 +175,43 @@ type AcceptSeatInviteResult struct {
 	Role        string `json:"role"`
 }
 
+// SeatInvitePreview is what the invite page shows before the invitee
+// accepts: the product, and the address the invitation is for (the
+// one they will sign in with).
+type SeatInvitePreview struct {
+	Email       string `json:"email"`
+	ProductName string `json:"product_name,omitempty"`
+}
+
+// PreviewSeatInvite looks an invitation up without accepting it, with
+// the same opaque SEAT_INVITE_INVALID for a bad, used or expired token,
+// or a licence no longer in good standing. It spends nothing.
+func (s *SeatService) PreviewSeatInvite(ctx context.Context, plainToken string) (*SeatInvitePreview, error) {
+	invalid := apperr.New(404, "SEAT_INVITE_INVALID", "this invitation is invalid or has expired")
+	seat, err := s.store.FindOpenSeatInvite(ctx, plainToken)
+	if errors.Is(err, store.ErrSeatInviteInvalid) {
+		return nil, invalid
+	}
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	lic := seat.License
+	if lic == nil || LicenseUsable(lic) != nil {
+		return nil, invalid
+	}
+	out := &SeatInvitePreview{Email: seat.Email}
+	if lic.Product != nil {
+		out.ProductName = lic.Product.Name
+	}
+	return out, nil
+}
+
 // AcceptSeatInvite is the portal-facing entry point for claiming a
 // seat invitation. The plain token IS the email-ownership proof, so
 // we don't require a prior session. We auto-create a user record
 // (keyed off the seat's email, NOT client input) if none exists.
 //
-// Failure cases (bad token, expired, removed, already accepted)
-// all collapse to a single SEAT_INVITE_INVALID error so an attacker
-// can't probe token validity by response shape.
+// Invite or license eligibility failures use the same SEAT_INVITE_INVALID response.
 func (s *SeatService) AcceptSeatInvite(ctx context.Context, plainToken string) (*AcceptSeatInviteResult, error) {
 	user, seat, err := s.store.AcceptSeatInvite(ctx, plainToken)
 	if err != nil {
@@ -192,35 +221,11 @@ func (s *SeatService) AcceptSeatInvite(ctx context.Context, plainToken string) (
 		}
 		return nil, apperr.Internal(err)
 	}
-	// Refuse to claim a seat on a license that's no longer in good
-	// standing. We undo the user_id + accepted_at fields so the row
-	// is back to "invited" state and the owner can re-invite cleanly,
-	// but the original token is deliberately *not* restored (see
-	// store.RollbackSeatAccept) — the plaintext has already been
-	// processed once, so re-issuing it would be a replay risk.
-	// Folded into the same opaque error so an attacker probing
-	// tokens can't tell license-state from invite-state.
-	lic, lerr := s.store.FindLicenseByID(ctx, seat.LicenseID)
-	if lerr != nil {
-		return nil, apperr.Internal(lerr)
-	}
-	switch lic.Status {
-	case "suspended", "revoked", "canceled", "expired":
-		if rbErr := s.store.RollbackSeatAccept(ctx, seat.ID); rbErr != nil {
-			s.logger.Error("seat accept rollback failed", "seat_id", seat.ID, "err", rbErr)
-		}
-		return nil, apperr.New(404, "SEAT_INVITE_INVALID",
-			"this invitation is invalid or has expired")
-	}
-	productName := ""
-	if lic.Product != nil {
-		productName = lic.Product.Name
-	}
 	return &AcceptSeatInviteResult{
 		UserID:      user.ID,
 		Email:       user.Email,
 		LicenseID:   seat.LicenseID,
-		ProductName: productName,
+		ProductName: seat.License.Product.Name,
 		Role:        seat.Role,
 	}, nil
 }

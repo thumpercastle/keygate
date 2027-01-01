@@ -1,4 +1,5 @@
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react"
+import { showToast } from "@/components/toast"
 import { auth, ServiceUnavailableError } from "@/lib/api"
 
 interface AuthUser {
@@ -16,7 +17,7 @@ interface AuthContextType {
   // The server could not be reached to confirm the session. Not a
   // sign-out: show a retry screen, never the login redirect.
   unavailable: boolean
-  logout: () => Promise<void>
+  logout: () => Promise<boolean> // false: still signed in
   refetch: () => Promise<void>
 }
 
@@ -24,7 +25,7 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
   unavailable: false,
-  logout: async () => {},
+  logout: async () => false,
   refetch: async () => {},
 })
 
@@ -74,9 +75,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const logout = async () => {
-    await auth.logout()
+  // Only clear local account state after the API confirms sign-out.
+  const logout = async (): Promise<boolean> => {
+    try {
+      await auth.logout()
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "Could not sign out. Try again.", "error")
+      return false
+    }
     setUser(null)
+    return true
   }
 
   return (

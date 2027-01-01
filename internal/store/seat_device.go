@@ -257,9 +257,11 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 			return ErrSigninNotPending
 		}
 
-		lic := new(model.License)
-		if err := tx.NewSelect().Model(lic).Where("id = ?", p.LicenseID).
-			For("UPDATE").Scan(ctx); err != nil {
+		lic, err := lockUsableLicense(ctx, tx, p.LicenseID)
+		if errors.Is(err, ErrLicenseStopped) {
+			return ErrSeatGone
+		}
+		if err != nil {
 			return err
 		}
 		email := req.Email
@@ -282,6 +284,23 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 				return ErrSeatGone
 			}
 			if seat.AcceptedAt == nil {
+				// An expired invite holds no place (liveSeatsSQL), so
+				// accepting it takes one: only while the licence has room.
+				if seat.InviteExpiresAt != nil {
+					now, err := databaseNow(ctx, tx)
+					if err != nil {
+						return err
+					}
+					if !now.Before(*seat.InviteExpiresAt) {
+						err = seatFitsIn(ctx, tx, lic.ID, lic.EffectiveLimits().Invitations, now)
+						if errors.Is(err, ErrSeatLimitReached) {
+							return ErrSeatGone
+						}
+						if err != nil {
+							return err
+						}
+					}
+				}
 				if err := acceptSeatIn(ctx, tx, seat, p.Now); err != nil {
 					return err
 				}
@@ -323,7 +342,7 @@ func (s *Store) ApproveDesktopSignin(ctx context.Context, p ApproveParams) (*App
 
 		// A device new to this seat. Is it a move?
 		var lastIdentifier string
-		err := tx.NewRaw(`SELECT identifier FROM seat_device_events
+		err = tx.NewRaw(`SELECT identifier FROM seat_device_events
 			WHERE license_id = ? AND email = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
 			lic.ID, email).Scan(ctx, &lastIdentifier)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

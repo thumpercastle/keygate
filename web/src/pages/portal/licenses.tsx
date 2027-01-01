@@ -36,6 +36,7 @@ import {
   portal,
   type Seat,
 } from "@/lib/api"
+import { holdsSeat } from "@/lib/seats"
 import { cn, formatDate, formatDay, statusColor } from "@/lib/utils"
 
 export default function PortalLicensesPage() {
@@ -578,7 +579,7 @@ function SeatsSection({ license }: { license: PortalLicense }) {
   })
 
   const seats = seatsQuery.data?.seats || []
-  const activeCount = seats.filter((s) => !s.removed_at).length
+  const activeCount = seats.filter((s) => holdsSeat(s)).length
   // maxSeats=0 means "no limit" per backend (internal/store/seats.go:81);
   // never gate the Add button in that case.
   const perSeat = license.plan?.per_seat === true
@@ -722,7 +723,9 @@ function SeatRow({
         <p className="text-xs text-muted-foreground mt-0.5">
           {accepted
             ? t("portal.joinedOn", { date: formatDay(seat.accepted_at!) })
-            : t("portal.invitedOn", { date: formatDay(seat.invited_at) })}
+            : holdsSeat(seat)
+              ? t("portal.invitedOn", { date: formatDay(seat.invited_at) })
+              : t("portal.inviteExpired", { date: formatDay(seat.invited_at) })}
         </p>
       </div>
       {canManage && (
@@ -1163,7 +1166,7 @@ function ChangeSeatsDialog({ license, onClose }: { license: PortalLicense; onClo
   const current = license.quantity ?? min
   const [quantity, setQuantity] = useState(current)
   const ownerSeat = license.owner_seat_released ? 0 : 1
-  const inUse = (license.seats?.filter((seat) => !seat.removed_at).length ?? 0) + ownerSeat
+  const inUse = (license.seats?.filter((seat) => holdsSeat(seat)).length ?? 0) + ownerSeat
   const valid = Number.isInteger(quantity) && quantity >= min && quantity <= max
   const changeMut = useMutation({
     mutationFn: () => portal.changeQuantity({ license_id: license.id, quantity }),

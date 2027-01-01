@@ -468,6 +468,30 @@ type Limits struct {
 	Invitations Limit
 }
 
+// GraceDays returns the plan's grace period or the default for a missing plan.
+func (l *License) GraceDays() int {
+	if l.Plan == nil {
+		return 7
+	}
+	return l.Plan.GraceDays
+}
+
+// UsableAt reports whether the license grants access at the given time.
+func (l *License) UsableAt(now time.Time) bool {
+	switch l.Status {
+	case StatusActive, StatusTrialing, StatusPastDue:
+		if l.ValidUntil == nil || !now.After(*l.ValidUntil) {
+			return true
+		}
+		grace := time.Duration(l.GraceDays()) * 24 * time.Hour
+		return !now.After(l.ValidUntil.Add(grace))
+	case StatusCanceled:
+		return l.ValidUntil != nil && now.Before(*l.ValidUntil)
+	default:
+		return false
+	}
+}
+
 // EffectiveLimits returns activation, seat (including the owner for per-seat
 // plans), and invitation caps. A nil plan keeps the historical defaults:
 // three activations and unlimited seats. Quantity zero is treated as one for
