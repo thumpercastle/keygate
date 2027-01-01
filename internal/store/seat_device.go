@@ -126,15 +126,15 @@ type SeatHolding struct {
 	Seat    *model.Seat
 }
 
-// FindSeatHoldings lists the licences of a product an address can sign
+// FindSeatHoldings lists licences across products an address can sign
 // in on, owner holdings first, then seats, each oldest first. Licences
 // come with plan and product loaded; lifecycle is the caller's check.
-func (s *Store) FindSeatHoldings(ctx context.Context, productID, email string) ([]SeatHolding, error) {
+func (s *Store) FindSeatHoldings(ctx context.Context, productIDs []string, email string) ([]SeatHolding, error) {
 	e := normalizeEmail(email)
 	var owned []*model.License
 	if err := s.DB.NewSelect().Model(&owned).
 		Relation("Plan").Relation("Plan.Entitlements").Relation("Product").
-		Where("license.product_id = ?", productID).
+		Where("license.product_id IN (?)", bun.List(productIDs)).
 		Where("lower(license.email) = ?", e).
 		Where("license.owner_seat_released = false").
 		OrderExpr("license.created_at ASC, license.id ASC").
@@ -147,7 +147,7 @@ func (s *Store) FindSeatHoldings(ctx context.Context, productID, email string) (
 		Relation("License.Product").
 		Where("lower(seat.email) = ?", e).
 		Where("seat.removed_at IS NULL").
-		Where("license.product_id = ?", productID).
+		Where("license.product_id IN (?)", bun.List(productIDs)).
 		OrderExpr("seat.created_at ASC, seat.id ASC").
 		Scan(ctx); err != nil {
 		return nil, err

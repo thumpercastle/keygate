@@ -89,6 +89,10 @@ func (s *SeatDeviceService) Start(ctx context.Context, in SigninStartInput) (*Si
 		return nil, err
 	}
 
+	if len(in.ProductIDs) > maxSigninProducts {
+		return nil, apperr.BadRequest("product_ids lists too many products")
+	}
+
 	count, err := s.store.CountRecentDesktopSignins(ctx, email)
 	if err != nil {
 		return nil, apperr.Internal(err)
@@ -97,29 +101,21 @@ func (s *SeatDeviceService) Start(ctx context.Context, in SigninStartInput) (*Si
 		return nil, apperr.New(429, "RATE_LIMITED", "too many sign-in requests, try again later")
 	}
 
-	if len(in.ProductIDs) > maxSigninProducts {
-		return nil, apperr.BadRequest("product_ids lists too many products")
+	candidates := make([]string, 0, maxSigninProducts)
+	for _, id := range in.ProductIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			candidates = append(candidates, id)
+		}
 	}
-	// The first listed product where the address holds a usable seat
-	// becomes the request's product; approve and poll then never need
-	// the list. With no seat anywhere the named product stands.
-	candidates := in.ProductIDs
-	if len(candidates) == 0 {
-		candidates = []string{in.ProductID}
+	if len(in.ProductIDs) == 0 {
+		candidates = append(candidates, strings.TrimSpace(in.ProductID))
 	}
-	var holding *store.SeatHolding
-	for _, id := range candidates {
-		if id = strings.TrimSpace(id); id == "" {
-			continue
-		}
-		h, err := s.resolveHolding(ctx, id, email)
-		if err != nil {
-			return nil, apperr.Internal(err)
-		}
-		if h != nil {
-			holding, in.ProductID = h, id
-			break
-		}
+	holding, err := s.resolveHolding(ctx, candidates, email)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	if holding != nil {
+		in.ProductID = holding.License.ProductID
 	}
 
 	linkToken, linkHash, err := store.NewOpaqueSecret()
@@ -183,22 +179,23 @@ func validateDeviceFields(productID, identifier, label, fingerprint string) erro
 	return nil
 }
 
-// resolveHolding picks the licence an address signs in on: the first
-// usable holding, owner holdings first. Nil when there is none.
-func (s *SeatDeviceService) resolveHolding(ctx context.Context, productID, email string) (*store.SeatHolding, error) {
-	holdings, err := s.store.FindSeatHoldings(ctx, productID, email)
+// Fetch all candidates together so the number of lookups doesn't reveal
+// where a match occurred. Product preference comes before owner priority.
+func (s *SeatDeviceService) resolveHolding(ctx context.Context, productIDs []string, email string) (*store.SeatHolding, error) {
+	if len(productIDs) == 0 {
+		return nil, nil
+	}
+	holdings, err := s.store.FindSeatHoldings(ctx, productIDs, email)
 	if err != nil {
 		return nil, err
 	}
-	for i := range holdings {
-		h := holdings[i]
-		if !seatSigninSupported(h.License) {
-			continue
+	for _, id := range productIDs {
+		for i := range holdings {
+			lic := holdings[i].License
+			if lic.ProductID == id && seatSigninSupported(lic) && s.licenses.assertUsable(lic) == nil {
+				return &holdings[i], nil
+			}
 		}
-		if s.licenses.assertUsable(h.License) != nil {
-			continue
-		}
-		return &h, nil
 	}
 	return nil, nil
 }
@@ -312,7 +309,7 @@ func (s *SeatDeviceService) Approve(ctx context.Context, linkToken, ip string) (
 		return nil, signinInvalid()
 	}
 
-	holding, err := s.resolveHolding(ctx, req.ProductID, req.Email)
+	holding, err := s.resolveHolding(ctx, []string{req.ProductID}, req.Email)
 	if err != nil {
 		return nil, apperr.Internal(err)
 	}

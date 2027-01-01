@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tabloy/keygate/internal/license"
 	"github.com/tabloy/keygate/internal/model"
 )
 
@@ -39,8 +40,8 @@ func (f *seatFixture) secondProduct(name, email string) (*model.Product, *model.
 }
 
 // signInAmong runs start → approve → poll for a request that names
-// productID and lists productIDs, and returns the licence it got.
-func (f *seatFixture) signInAmong(email, productID string, productIDs []string, identifier string) string {
+// productID and lists productIDs, and returns the verified token.
+func (f *seatFixture) signInAmong(email, productID string, productIDs []string, identifier string) *license.VerifyToken {
 	f.t.Helper()
 	res, err := f.svc.Start(f.ctx, SigninStartInput{
 		Email: email, ProductID: productID, ProductIDs: productIDs,
@@ -60,7 +61,14 @@ func (f *seatFixture) signInAmong(email, productID string, productIDs []string, 
 	if err != nil || poll.SeatSession == nil {
 		f.t.Fatalf("poll = %+v, %v", poll, err)
 	}
-	return poll.SeatSession.LicenseID
+	tok, err := license.Verify(poll.Token, f.pub)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if tok.LicenseID != poll.LicenseID {
+		f.t.Fatal("signed licence differs from poll result")
+	}
+	return tok
 }
 
 func TestSeatSignin_ProductListPicksFirstProductWithSeat(t *testing.T) {
@@ -68,16 +76,16 @@ func TestSeatSignin_ProductListPicksFirstProductWithSeat(t *testing.T) {
 	empty, _ := f.secondProduct("empty", "")
 
 	// The named product has no seat for this address; a listed one has.
-	got := f.signInAmong(f.license.Email, empty.ID, []string{empty.ID, f.product.ID}, "dev-list-1")
-	if got != f.license.ID {
-		t.Fatalf("signed in to licence %s, want %s", got, f.license.ID)
+	got := f.signInAmong(f.license.Email, empty.ID, []string{empty.ID, "", empty.ID, " ", " " + f.product.ID + " "}, "dev-list-1")
+	if got.LicenseID != f.license.ID || got.ProductID != f.license.ProductID {
+		t.Fatalf("signed claims = %+v, want licence %s", got, f.license.ID)
 	}
 
 	// With a seat under both, the first listed product wins.
 	other, otherLic := f.secondProduct("other", f.license.Email)
 	got = f.signInAmong(f.license.Email, f.product.ID, []string{other.ID, f.product.ID}, "dev-list-2")
-	if got != otherLic.ID {
-		t.Fatalf("signed in to licence %s, want the first listed product's %s", got, otherLic.ID)
+	if got.LicenseID != otherLic.ID || got.ProductID != otherLic.ProductID {
+		t.Fatalf("signed claims = %+v, want the first listed product's %s", got, otherLic.ID)
 	}
 }
 
@@ -99,17 +107,19 @@ func TestSeatSignin_ProductListDoesNotRevealSeats(t *testing.T) {
 		len(known.PollSecret) != len(unknown.PollSecret) || len(known.RequestID) != len(unknown.RequestID) {
 		t.Fatalf("responses differ: %+v vs %+v", known, unknown)
 	}
+	req, err := f.st.FindDesktopSigninByID(f.ctx, unknown.RequestID)
+	if err != nil || req.ProductID != empty.ID {
+		t.Fatalf("expected fallback product %s, got %+v, %v", empty.ID, req, err)
+	}
 	if f.lastLink(stranger) != "" {
 		t.Fatal("a stranger was mailed a link")
 	}
 }
 
 func TestSeatSignin_ProductListIsBounded(t *testing.T) {
-	f := newSeatFixture(t)
-	long := make([]string, maxSigninProducts+1)
-	for i := range long {
-		long[i] = f.product.ID
-	}
-	_, err := f.svc.Start(f.ctx, SigninStartInput{Email: f.license.Email, ProductID: f.product.ID, ProductIDs: long, Identifier: "x"})
+	_, err := new(SeatDeviceService).Start(t.Context(), SigninStartInput{
+		Email: "owner@example.com", ProductID: "primary", Identifier: "x",
+		ProductIDs: make([]string, maxSigninProducts+1),
+	})
 	assertCode(t, err, 400, "BAD_REQUEST")
 }
