@@ -607,6 +607,7 @@ const zh = {
   "portal.seatsUsedUnlimited": "已用 {used} 个席位",
   "portal.joinedOn": "{date} 加入",
   "portal.invitedOn": "{date} 已邀请 · 尚未登录",
+  "portal.inviteExpired": "{date} 已邀请 · 邀请已过期，重新添加即可续期",
   "portal.noQuota": "此套餐没有用量限制。",
   "portal.noName": "未设置",
   "portal.emailSignInNote": "您使用此地址登录，席位邀请和登录链接也会发送到这里。",

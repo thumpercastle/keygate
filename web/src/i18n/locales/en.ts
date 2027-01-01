@@ -628,6 +628,7 @@ const en = {
   "portal.seatsUsedUnlimited": "{used} seats used",
   "portal.joinedOn": "Joined {date}",
   "portal.invitedOn": "Invited {date} · not signed in yet",
+  "portal.inviteExpired": "Invited {date} · invitation expired, add them again to renew it",
   "portal.noQuota": "This plan has no usage limits.",
   "portal.noName": "Not set",
   "portal.emailSignInNote": "You sign in with this address. Seat invitations and sign-in links are sent here too.",

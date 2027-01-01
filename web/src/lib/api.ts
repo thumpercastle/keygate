@@ -862,6 +862,7 @@ export interface Seat {
   user_id?: string
   invited_at: string
   accepted_at?: string
+  invite_expires_at?: string
   removed_at?: string
   created_at: string
 }
